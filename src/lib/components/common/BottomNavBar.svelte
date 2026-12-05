@@ -5,6 +5,7 @@
     { href: '/', icon: 'home', label: 'Beranda' },
     { href: '/tambah', icon: 'add_circle', label: 'Tambah' },
     { href: '/riwayat', icon: 'history', label: 'Riwayat' },
+    { href: '/analisis', icon: 'analytics', label: 'Analisis' },
     { href: '/profil', icon: 'person', label: 'Profil' },
   ];
 

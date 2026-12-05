@@ -1,6 +1,7 @@
 import { json } from '@sveltejs/kit';
 import type { RequestHandler } from './$types';
 import { computeFinancialSummary } from '$lib/wallet-helpers';
+import { computeCategorySpendMap } from '$lib/budget-helpers';
 
 export const GET: RequestHandler = async (event) => {
   try {
@@ -28,7 +29,7 @@ export const GET: RequestHandler = async (event) => {
         .eq('user_id', user.id),
       event.locals.supabase
         .from('transactions')
-        .select('amount, type, date, to_wallet_id')
+        .select('amount, type, date, to_wallet_id, category_id')
         .eq('user_id', user.id)
         .gte('date', startDate)
         .lte('date', endDate),
@@ -46,15 +47,21 @@ export const GET: RequestHandler = async (event) => {
         .eq('user_id', user.id),
     ]);
 
+    const monthRows = monthRes.data ?? [];
     const summary = computeFinancialSummary(
       allTimeRes.data ?? [],
-      monthRes.data ?? [],
+      monthRows,
       prevRes.data ?? [],
       todayStr,
       walletsRes.data ?? []
     );
 
-    return json(summary);
+    const categorySpend = computeCategorySpendMap(monthRows);
+
+    return json({
+      ...summary,
+      categorySpend,
+    });
   } catch (err) {
     console.error('[/api/transactions/summary GET] Server Error:', err);
     return json({ error: 'Internal Server Error' }, { status: 500 });

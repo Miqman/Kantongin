@@ -20,8 +20,24 @@ export interface LocalTransaction {
   category_id: string | null;
   wallet_id: string;
   to_wallet_id?: string | null;
+  recurring_id?: string | null;
+  recurring_date?: string | null;
   note: string;
   date: string;
+  created_at: string;
+}
+
+export interface LocalRecurringRule {
+  id: string;
+  user_id: string | null;
+  wallet_id: string;
+  category_id: string;
+  type: 'income' | 'expense';
+  amount: number;
+  note: string;
+  day_of_month: number;
+  next_date: string;
+  is_active: boolean;
   created_at: string;
 }
 
@@ -47,6 +63,7 @@ const db = new Dexie('KantonginDB') as Dexie & {
   categories: EntityTable<LocalCategory, 'id'>;
   budgets: EntityTable<LocalBudget, 'id'>;
   wallets: EntityTable<LocalWallet, 'id'>;
+  recurring_rules: EntityTable<LocalRecurringRule, 'id'>;
 };
 
 // Schema declaration — strictly backward-compatible
@@ -119,6 +136,14 @@ db.version(4)
         }
       });
   });
+
+db.version(5).stores({
+  transactions: 'id, date, category_id, client_id, wallet_id, to_wallet_id, type, [recurring_id+recurring_date]',
+  categories: 'id, is_default',
+  budgets: 'id, period',
+  wallets: 'id, is_archived',
+  recurring_rules: 'id, next_date, is_active',
+});
 
 export { db };
 export default db;
