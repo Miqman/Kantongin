@@ -9,17 +9,20 @@ import {
   type SyncBudgetLike,
 } from './sync-helpers';
 import { planWalletMigration, resolveTxType, txAbsAmount } from './wallet-helpers';
+import { planRecurringMigration, type RecurringRuleLike } from './recurring';
 import type { Wallet } from '$lib/types';
 
 let migrationInFlight: Promise<number> | null = null;
 
 async function runMigrationInternal(): Promise<number> {
-  const [localTransactions, localCategories, localBudgets, localWallets] = await Promise.all([
-    db.transactions.toArray(),
-    db.categories.toArray(),
-    db.budgets.toArray(),
-    db.wallets.toArray(),
-  ]);
+  const [localTransactions, localCategories, localBudgets, localWallets, localRecurring] =
+    await Promise.all([
+      db.transactions.toArray(),
+      db.categories.toArray(),
+      db.budgets.toArray(),
+      db.wallets.toArray(),
+      db.recurring_rules.toArray(),
+    ]);
 
   const hasCustomCategories = localCategories.some((c) => !c.is_default);
   const hasCustomWallets = localWallets.some(
@@ -29,6 +32,7 @@ async function runMigrationInternal(): Promise<number> {
   if (
     localTransactions.length === 0 &&
     localBudgets.length === 0 &&
+    localRecurring.length === 0 &&
     !hasCustomCategories &&
     !hasCustomWallets
   ) {
@@ -240,12 +244,40 @@ async function runMigrationInternal(): Promise<number> {
     }
   }
 
+  // ─── STEP 6b: Deduplicated recurring rules migration ──────────────────────
+  if (localRecurring.length > 0) {
+    const recRes = await fetch('/api/recurring');
+    if (!recRes.ok) {
+      throw new Error(`Gagal mengambil jadwal berulang server: ${recRes.status}`);
+    }
+    const serverRules: RecurringRuleLike[] = await recRes.json();
+    const rulesToCreate = planRecurringMigration(
+      localRecurring,
+      serverRules,
+      walletIdMap,
+      categoryIdMap,
+      primaryServerWalletId
+    );
+
+    for (const rule of rulesToCreate) {
+      const res = await fetch('/api/recurring', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(rule),
+      });
+      if (!res.ok) {
+        throw new Error(`Gagal migrasi transaksi berulang: ${res.status}`);
+      }
+    }
+  }
+
   // ─── STEP 7: Clear local IndexedDB only after all steps succeed ───────────
   await Promise.all([
     db.transactions.clear(),
     db.categories.clear(),
     db.budgets.clear(),
     db.wallets.clear(),
+    db.recurring_rules.clear(),
   ]);
   logger.log('[Sync] Local IndexedDB cleared.');
 

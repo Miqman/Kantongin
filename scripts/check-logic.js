@@ -14,6 +14,23 @@ import {
   planWalletMigration,
   resolveTxType,
 } from '../src/lib/wallet-helpers.ts';
+import {
+  computeInitialNextDate,
+  computeNextRecurringDate,
+  getDueRecurringRules,
+  planRecurringMigration,
+} from '../src/lib/recurring.ts';
+import {
+  checkCategoryBudgetTotalWarning,
+  computeCategoryBudgetProgress,
+  computeCategorySpendMap,
+  evaluateBudgetStatus,
+  getTopCategoryBudgets,
+} from '../src/lib/budget-helpers.ts';
+import {
+  computeCycleAnalysis,
+  getPaydayCycleByOffset,
+} from '../src/lib/analytics.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -237,4 +254,171 @@ assert.strictEqual(wPlan.walletsToCreate[0].localId, 'lw-2');
 assert.strictEqual(wPlan.duplicateLocalToPrimary.get('lw-3'), 'lw-2');
 
 console.log('✓ Verified Stage 2 multi-wallet balances, transfer exclusion & migration dedup.\n');
+
+// ── Check 6: Stage 3 Recurring Rules Date Clamping & Catch-Up ───────────────
+console.log('[Check 6] Testing Stage 3 recurring date clamping & due-period catch-up...');
+
+// Non-leap year (2026): Jan 31 -> Feb 28 -> Mar 31 -> Apr 30 -> May 31
+let d = '2026-01-31';
+d = computeNextRecurringDate(d, 31);
+assert.strictEqual(d, '2026-02-28');
+d = computeNextRecurringDate(d, 31);
+assert.strictEqual(d, '2026-03-31');
+d = computeNextRecurringDate(d, 31);
+assert.strictEqual(d, '2026-04-30');
+d = computeNextRecurringDate(d, 31);
+assert.strictEqual(d, '2026-05-31');
+
+// Leap year (2028): Jan 31 -> Feb 29 -> Mar 31; Dec 31 -> Jan 31 next year
+assert.strictEqual(computeNextRecurringDate('2028-01-31', 31), '2028-02-29');
+assert.strictEqual(computeNextRecurringDate('2028-02-29', 31), '2028-03-31');
+assert.strictEqual(computeNextRecurringDate('2026-12-31', 31), '2027-01-31');
+
+// Initial next_date relative to local today
+assert.strictEqual(computeInitialNextDate(15, '2026-12-05'), '2026-12-15');
+assert.strictEqual(computeInitialNextDate(5, '2026-12-05'), '2026-12-05');
+assert.strictEqual(computeInitialNextDate(4, '2026-12-05'), '2027-01-04');
+
+// Multi-month missed schedule surfaces 1 period at a time until caught up
+const sampleRules = [
+  { id: 'r1', wallet_id: 'w1', category_id: 'c1', type: 'expense', amount: 500000, note: 'WiFi', day_of_month: 5, next_date: '2026-10-05', is_active: true },
+  { id: 'r2', wallet_id: 'w1', category_id: 'c1', type: 'expense', amount: 100000, note: 'Paused', day_of_month: 1, next_date: '2026-09-01', is_active: false },
+];
+const due1 = getDueRecurringRules(sampleRules, '2026-12-05');
+assert.strictEqual(due1.length, 1);
+assert.strictEqual(due1[0].next_date, '2026-10-05');
+const nextAfterOct = computeNextRecurringDate(due1[0].next_date, due1[0].day_of_month);
+assert.strictEqual(nextAfterOct, '2026-11-05');
+
+// Migration dedup
+const recToCreate = planRecurringMigration(
+  [
+    { id: 'lr1', wallet_id: 'lw1', category_id: 'lc1', type: 'expense', amount: 300000, note: 'Internet', day_of_month: 10, next_date: '2026-12-10', is_active: true },
+    { id: 'lr2', wallet_id: 'lw1', category_id: 'lc1', type: 'income', amount: 5000000, note: 'Gaji', day_of_month: 27, next_date: '2026-12-27', is_active: true },
+  ],
+  [
+    { id: 'sr1', wallet_id: 'sw1', category_id: 'sc1', type: 'expense', amount: 300000, note: 'internet ', day_of_month: 10, next_date: '2027-01-10', is_active: true },
+  ],
+  new Map([['lw1', 'sw1']]),
+  new Map([['lc1', 'sc1']]),
+  'sw1'
+);
+assert.strictEqual(recToCreate.length, 1);
+assert.strictEqual(recToCreate[0].note, 'Gaji');
+
+console.log('✓ Verified Stage 3 recurring date clamping, catch-up & migration dedup.\n');
+
+// ── Check 7: Stage 4 Category Budgets Thresholds, Top 3 & Total Warning ─────
+console.log('[Check 7] Testing Stage 4 category budgets thresholds, top 3 & warning...');
+
+assert.strictEqual(evaluateBudgetStatus(790_000, 1_000_000), 'normal');
+assert.strictEqual(evaluateBudgetStatus(800_000, 1_000_000), 'warning');
+assert.strictEqual(evaluateBudgetStatus(999_999, 1_000_000), 'warning');
+assert.strictEqual(evaluateBudgetStatus(1_000_000, 1_000_000), 'exceeded');
+assert.strictEqual(evaluateBudgetStatus(1_250_000, 1_000_000), 'exceeded');
+
+const spendMap = computeCategorySpendMap([
+  { type: 'expense', amount: 850_000, category_id: 'c-food' },
+  { type: 'expense', amount: 1_200_000, category_id: 'c-shop' },
+  { type: 'expense', amount: 100_000, category_id: 'c-trans' },
+  { type: 'expense', amount: 400_000, category_id: 'c-fun' },
+  { type: 'transfer', amount: 900_000, category_id: null, to_wallet_id: 'w2' },
+  { type: 'income', amount: 5_000_000, category_id: 'c-food' },
+]);
+assert.strictEqual(spendMap['c-food'], 850_000);
+assert.strictEqual(spendMap['c-shop'], 1_200_000);
+
+const testBudgets = [
+  { id: 'b-global', category_id: null, limit_amount: 2_500_000, period: 'monthly' },
+  { id: 'b-food', category_id: 'c-food', limit_amount: 1_000_000, period: 'monthly' },   // 85% warning
+  { id: 'b-shop', category_id: 'c-shop', limit_amount: 1_000_000, period: 'monthly' },   // 120% exceeded
+  { id: 'b-trans', category_id: 'c-trans', limit_amount: 500_000, period: 'monthly' },   // 20% normal
+  { id: 'b-fun', category_id: 'c-fun', limit_amount: 500_000, period: 'monthly' },       // 80% warning
+];
+const testCats = [
+  { id: 'c-food', name: 'Makan', icon: 'restaurant', color: '#ff9800' },
+  { id: 'c-shop', name: 'Belanja', icon: 'shopping_cart', color: '#e91e63' },
+  { id: 'c-trans', name: 'Transport', icon: 'directions_car', color: '#2196f3' },
+  { id: 'c-fun', name: 'Hiburan', icon: 'movie', color: '#9c27b0' },
+];
+
+const progress = computeCategoryBudgetProgress(testBudgets, spendMap, testCats);
+const top3 = getTopCategoryBudgets(progress, 3);
+assert.deepStrictEqual(
+  top3.map((p) => p.categoryId),
+  ['c-shop', 'c-food', 'c-fun']
+);
+assert.strictEqual(top3[0].status, 'exceeded');
+assert.strictEqual(top3[0].barPercent, 100);
+assert.strictEqual(top3[1].status, 'warning');
+assert.strictEqual(top3[2].status, 'warning');
+
+const warn = checkCategoryBudgetTotalWarning(testBudgets);
+assert.strictEqual(warn.sumCategoryBudgets, 3_000_000);
+assert.strictEqual(warn.totalBudget, 2_500_000);
+assert.strictEqual(warn.exceedsTotal, true);
+
+console.log('✓ Verified Stage 4 category budgets thresholds, top 3 & total warning.\n');
+
+// ── Check 8: Stage 5 Cycle Analytics (Transfers Excluded & Empty Cycle) ─────
+console.log('[Check 8] Testing Stage 5 cycle analytics aggregation & empty cycle handling...');
+
+const c0 = getPaydayCycleByOffset('2026-12-05', 27, 0);
+assert.strictEqual(c0.start, '2026-11-27');
+assert.strictEqual(c0.end, '2026-12-26');
+const c1 = getPaydayCycleByOffset('2026-12-05', 27, 1);
+assert.strictEqual(c1.start, '2026-10-27');
+assert.strictEqual(c1.end, '2026-11-26');
+
+const analyticsCats = [
+  { id: 'c1', name: 'Makan', icon: 'restaurant', color: '#ff9800' },
+  { id: 'c2', name: 'Belanja', icon: 'shopping_cart', color: '#e91e63' },
+  { id: 'c3', name: 'Gaji', icon: 'payments', color: '#4caf50' },
+];
+const analyticsTxs = [
+  // Current cycle (2026-11-27 .. 2026-12-26)
+  { id: 't1', type: 'income', amount: 10_000_000, category_id: 'c3', date: '2026-11-28', note: 'Gaji' },
+  { id: 't2', type: 'expense', amount: 600_000, category_id: 'c1', date: '2026-12-01', note: 'Makan A' },
+  { id: 't3', type: 'expense', amount: 400_000, category_id: 'c2', date: '2026-12-02', note: 'Belanja B' },
+  { id: 't4', type: 'expense', amount: 250_000, category_id: 'c1', date: '2026-12-03', note: 'Makan C' },
+  { id: 't5', type: 'expense', amount: 150_000, category_id: 'c2', date: '2026-12-04', note: 'Belanja D' },
+  { id: 't6', type: 'expense', amount: 100_000, category_id: 'c1', date: '2026-12-05', note: 'Makan E' },
+  { id: 't7', type: 'expense', amount: 50_000, category_id: 'c1', date: '2026-12-05', note: 'Makan F' },
+  // Transfer must be excluded
+  { id: 't-trf', type: 'transfer', amount: 3_000_000, category_id: null, wallet_id: 'w1', to_wallet_id: 'w2', date: '2026-12-03', note: 'Pindah dana' },
+  // Previous cycle (2026-10-27 .. 2026-11-26)
+  { id: 't-prev1', type: 'expense', amount: 500_000, category_id: 'c1', date: '2026-11-10', note: 'Makan Lalu' },
+];
+
+const res = computeCycleAnalysis(analyticsTxs, analyticsCats, '2026-12-05', 27, 0);
+assert.strictEqual(res.isEmpty, false);
+assert.strictEqual(res.totals.income, 10_000_000);
+assert.strictEqual(res.totals.expense, 1_550_000);
+assert.strictEqual(res.totals.net, 8_450_000);
+assert.strictEqual(res.trend6Cycles.length, 6);
+assert.strictEqual(res.topExpenses.length, 5);
+assert.strictEqual(res.topExpenses[0].id, 't2');
+assert.strictEqual(res.topExpenses[4].id, 't6'); // t7 (50k) excluded from top 5
+const shareSum = res.categoryShares.reduce((s, c) => s + c.sharePercent, 0);
+assert.ok(Math.abs(shareSum - 100) < 0.001);
+
+const makanCmp = res.categoryComparisons.find((c) => c.categoryId === 'c1');
+assert.strictEqual(makanCmp.previousAmount, 500_000);
+assert.strictEqual(makanCmp.currentAmount, 1_000_000);
+assert.strictEqual(makanCmp.deltaPercent, 100);
+
+const belanjaCmp = res.categoryComparisons.find((c) => c.categoryId === 'c2');
+assert.strictEqual(belanjaCmp.previousAmount, 0);
+assert.strictEqual(belanjaCmp.deltaPercent, null); // "Baru"
+
+// Empty cycle check (no NaN)
+const emptyRes = computeCycleAnalysis([], analyticsCats, '2026-12-05', 27, 0);
+assert.strictEqual(emptyRes.isEmpty, true);
+assert.strictEqual(emptyRes.totals.income, 0);
+assert.strictEqual(emptyRes.totals.expense, 0);
+assert.strictEqual(emptyRes.totals.net, 0);
+assert.strictEqual(emptyRes.trend6Cycles.length, 6);
+assert.strictEqual(emptyRes.topExpenses.length, 0);
+
+console.log('✓ Verified Stage 5 cycle analytics aggregation & empty cycle handling.\n');
 console.log('ALL SELF-CHECKS PASSED SUCCESSFULLY!');

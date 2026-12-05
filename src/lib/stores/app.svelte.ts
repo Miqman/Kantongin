@@ -2,15 +2,22 @@ import db, { generateId } from '$lib/db/dexie';
 import { logger } from '$lib/logger';
 import { migrateGuestToCloud } from '$lib/sync';
 import { computeWalletBalances, resolveTxType, txAbsAmount } from '$lib/wallet-helpers';
+import {
+  computeNextRecurringDate,
+  getDueRecurringRules,
+  getLocalTodayISO,
+} from '$lib/recurring';
 import type {
   AppUser,
   Transaction,
   Budget,
   Category,
   Wallet,
+  RecurringRule,
   TransactionInput,
   CategoryInput,
   WalletInput,
+  RecurringRuleInput,
   BudgetPeriod,
 } from '$lib/types';
 
@@ -34,6 +41,8 @@ const getInitialPaydayDate = (): number => {
 let fetchDataInFlight: Promise<void> | null = null;
 let fetchCatsInFlight: Promise<void> | null = null;
 let fetchWalletsInFlight: Promise<void> | null = null;
+let fetchRecurringInFlight: Promise<void> | null = null;
+const recurringActionInFlight = new Set<string>();
 let globalInitialized = false;
 
 class AppStore {
@@ -42,6 +51,8 @@ class AppStore {
   budgets = $state<Budget[]>([]);
   categories = $state<Category[]>([]);
   wallets = $state<Wallet[]>([]);
+  recurringRules = $state<RecurringRule[]>([]);
+  cycleCategorySpend = $state<Record<string, number>>({});
   isLoading = $state(true);
   isSyncing = $state(false);
   isLoadingMore = $state(false);
@@ -58,6 +69,7 @@ class AppStore {
   walletMap = $derived(new Map(this.wallets.map((w) => [w.id, w])));
   activeWallets = $derived(this.wallets.filter((w) => !w.is_archived));
   primaryWalletId = $derived(this.activeWallets[0]?.id ?? this.wallets[0]?.id ?? '');
+  dueRecurringRules = $derived(getDueRecurringRules(this.recurringRules, getLocalTodayISO()));
 
   // ── Auth & Initialization ─────────────────────────────────────────────────
   async checkAuth(): Promise<AppUser | null> {
@@ -98,13 +110,14 @@ class AppStore {
 
       if (this.user) {
         try {
-          const [txCount, bdgCount, catCount, walletCount] = await Promise.all([
+          const [txCount, bdgCount, catCount, walletCount, recCount] = await Promise.all([
             db.transactions.count(),
             db.budgets.count(),
             db.categories.count(),
             db.wallets.count(),
+            db.recurring_rules.count(),
           ]);
-          if (txCount > 0 || bdgCount > 0 || catCount > 0 || walletCount > 0) {
+          if (txCount > 0 || bdgCount > 0 || catCount > 0 || walletCount > 0 || recCount > 0) {
             logger.log('[AppStore Migration] Checking guest data for migration...');
             await migrateGuestToCloud();
           }
@@ -113,7 +126,11 @@ class AppStore {
         }
       }
 
-      await Promise.all([this.fetchCategories(true), this.fetchWallets(true)]);
+      await Promise.all([
+        this.fetchCategories(true),
+        this.fetchWallets(true),
+        this.fetchRecurringRules(true),
+      ]);
       await this.fetchData({ force: true });
     }
   }
@@ -299,6 +316,7 @@ class AppStore {
             fetch('/api/transactions'),
             fetch('/api/budgets'),
             this.fetchWallets(true),
+            this.fetchRecurringRules(true),
           ]);
 
           const txJson = await txRes.json();
@@ -321,7 +339,7 @@ class AppStore {
           this.hasMore = hasMore;
           this.lastFetchedAt = Date.now();
         } else {
-          await this.fetchWallets(true);
+          await Promise.all([this.fetchWallets(true), this.fetchRecurringRules(true)]);
           const [txData, catData, bdgData] = await Promise.all([
             db.transactions.orderBy('date').reverse().toArray(),
             db.categories.toArray(),
@@ -667,8 +685,15 @@ class AppStore {
   }
 
   // ── Budgets ───────────────────────────────────────────────────────────────
-  async setBudget(limitAmount: number, period: BudgetPeriod = 'monthly'): Promise<void> {
-    const existing = this.budgets.find((b) => b.period === period && !b.category_id);
+  async setBudget(
+    limitAmount: number,
+    period: BudgetPeriod = 'monthly',
+    categoryId: string | null = null
+  ): Promise<void> {
+    const targetCategoryId = categoryId ?? null;
+    const existing = this.budgets.find(
+      (b) => b.period === period && (b.category_id ?? null) === targetCategoryId
+    );
 
     try {
       if (this.user) {
@@ -676,14 +701,23 @@ class AppStore {
           const res = await fetch('/api/budgets', {
             method: 'PUT',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ id: existing.id, limit_amount: limitAmount, period }),
+            body: JSON.stringify({
+              id: existing.id,
+              limit_amount: limitAmount,
+              period,
+              category_id: targetCategoryId,
+            }),
           });
           if (!res.ok) throw new Error('Gagal update budget');
         } else {
           const res = await fetch('/api/budgets', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ limit_amount: limitAmount, period }),
+            body: JSON.stringify({
+              limit_amount: limitAmount,
+              period,
+              category_id: targetCategoryId,
+            }),
           });
           if (!res.ok) throw new Error('Gagal simpan budget');
         }
@@ -694,7 +728,7 @@ class AppStore {
           await db.budgets.add({
             id: generateId(),
             user_id: null,
-            category_id: null,
+            category_id: targetCategoryId,
             limit_amount: limitAmount,
             period,
           });
@@ -756,7 +790,10 @@ class AppStore {
         if (!res.ok) throw new Error('Gagal menghapus kategori');
       } else {
         await db.categories.delete(id);
+        // Cascade delete budget terkait kategori ini di mode tamu
+        await db.budgets.filter((b) => b.category_id === id).delete();
       }
+      this.budgets = this.budgets.filter((b) => b.category_id !== id);
       await this.fetchCategories(true);
     } catch (err) {
       logger.error('[AppStore] Delete Category Error:', err);
@@ -780,6 +817,218 @@ class AppStore {
     } catch (err) {
       logger.error('[AppStore] Update Category Error:', err);
       throw err;
+    }
+  }
+
+  // ── Recurring Rules ───────────────────────────────────────────────────────
+  async fetchRecurringRules(force = false): Promise<void> {
+    if (fetchRecurringInFlight) return fetchRecurringInFlight;
+    if (!force && this.recurringRules.length > 0) return;
+
+    fetchRecurringInFlight = (async () => {
+      try {
+        if (this.user) {
+          const res = await fetch('/api/recurring');
+          if (!res.ok) throw new Error('Gagal mengambil transaksi berulang');
+          const data: RecurringRule[] = await res.json();
+          this.recurringRules = Array.isArray(data) ? data : [];
+        } else {
+          const [rules, cats] = await Promise.all([
+            db.recurring_rules.toArray(),
+            db.categories.toArray(),
+          ]);
+          const catMap = new Map(cats.map((c) => [c.id, c as Category]));
+          this.recurringRules = rules
+            .map((r) => ({
+              ...r,
+              category: catMap.get(r.category_id) ?? null,
+            }))
+            .sort((a, b) => {
+              if (a.is_active !== b.is_active) return a.is_active ? -1 : 1;
+              return a.next_date.localeCompare(b.next_date);
+            });
+        }
+      } catch (err) {
+        logger.error('[AppStore] Fetch Recurring Error:', err);
+      } finally {
+        fetchRecurringInFlight = null;
+      }
+    })();
+
+    return fetchRecurringInFlight;
+  }
+
+  async addRecurringRule(data: RecurringRuleInput): Promise<void> {
+    try {
+      if (this.user) {
+        const res = await fetch('/api/recurring', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            ...data,
+            amount: Math.abs(Number(data.amount)),
+            note: data.note ?? '',
+            is_active: data.is_active ?? true,
+          }),
+        });
+        if (!res.ok) {
+          const errBody = await res.json().catch(() => ({}));
+          throw new Error(errBody?.error ?? 'Gagal menambah jadwal berulang');
+        }
+      } else {
+        await db.recurring_rules.add({
+          id: generateId(),
+          user_id: null,
+          wallet_id: data.wallet_id || this.primaryWalletId,
+          category_id: data.category_id,
+          type: data.type,
+          amount: Math.abs(Number(data.amount)),
+          note: data.note ?? '',
+          day_of_month: data.day_of_month,
+          next_date: data.next_date.slice(0, 10),
+          is_active: data.is_active ?? true,
+          created_at: new Date().toISOString(),
+        });
+      }
+      await this.fetchRecurringRules(true);
+    } catch (err) {
+      logger.error('[AppStore] Add Recurring Error:', err);
+      throw err;
+    }
+  }
+
+  async updateRecurringRule(id: string, data: Partial<RecurringRuleInput>): Promise<void> {
+    try {
+      if (this.user) {
+        const res = await fetch(`/api/recurring/${id}`, {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(data),
+        });
+        if (!res.ok) {
+          const errBody = await res.json().catch(() => ({}));
+          throw new Error(errBody?.error ?? 'Gagal memperbarui jadwal berulang');
+        }
+      } else {
+        await db.recurring_rules.update(id, {
+          ...(data.wallet_id !== undefined ? { wallet_id: data.wallet_id } : {}),
+          ...(data.category_id !== undefined ? { category_id: data.category_id } : {}),
+          ...(data.type !== undefined ? { type: data.type } : {}),
+          ...(data.amount !== undefined ? { amount: Math.abs(Number(data.amount)) } : {}),
+          ...(data.note !== undefined ? { note: data.note } : {}),
+          ...(data.day_of_month !== undefined ? { day_of_month: data.day_of_month } : {}),
+          ...(data.next_date !== undefined ? { next_date: data.next_date.slice(0, 10) } : {}),
+          ...(data.is_active !== undefined ? { is_active: data.is_active } : {}),
+        });
+      }
+      await this.fetchRecurringRules(true);
+    } catch (err) {
+      logger.error('[AppStore] Update Recurring Error:', err);
+      throw err;
+    }
+  }
+
+  async deleteRecurringRule(id: string): Promise<void> {
+    try {
+      if (this.user) {
+        const res = await fetch(`/api/recurring/${id}`, { method: 'DELETE' });
+        if (!res.ok) throw new Error('Gagal menghapus jadwal berulang');
+      } else {
+        await db.recurring_rules.delete(id);
+      }
+      await this.fetchRecurringRules(true);
+    } catch (err) {
+      logger.error('[AppStore] Delete Recurring Error:', err);
+      throw err;
+    }
+  }
+
+  async confirmRecurringRule(rule: RecurringRule): Promise<boolean> {
+    const key = `${rule.id}::${rule.next_date}`;
+    if (recurringActionInFlight.has(key)) return false;
+    recurringActionInFlight.add(key);
+
+    try {
+      const periodDate = rule.next_date.slice(0, 10);
+      if (this.user) {
+        const res = await fetch(`/api/recurring/${rule.id}/confirm`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ expected_next_date: periodDate }),
+        });
+        if (!res.ok) {
+          const errBody = await res.json().catch(() => ({}));
+          throw new Error(errBody?.error ?? 'Gagal mencatat jadwal berulang');
+        }
+        await this.fetchData({ force: true, background: true });
+        return true;
+      } else {
+        const existingCount = await db.transactions
+          .where('[recurring_id+recurring_date]')
+          .equals([rule.id, periodDate])
+          .count();
+
+        if (existingCount === 0) {
+          await db.transactions.add({
+            id: generateId(),
+            user_id: null,
+            client_id: generateId(),
+            type: rule.type,
+            amount: Math.abs(Number(rule.amount)),
+            category_id: rule.category_id,
+            wallet_id: rule.wallet_id || this.primaryWalletId,
+            to_wallet_id: null,
+            recurring_id: rule.id,
+            recurring_date: periodDate,
+            note: rule.note ?? '',
+            date: periodDate,
+            created_at: new Date().toISOString(),
+          });
+        }
+
+        const nextDate = computeNextRecurringDate(periodDate, rule.day_of_month);
+        await db.recurring_rules.update(rule.id, { next_date: nextDate });
+        await this.fetchData({ force: true, background: true });
+        return true;
+      }
+    } catch (err) {
+      logger.error('[AppStore] Confirm Recurring Error:', err);
+      throw err;
+    } finally {
+      recurringActionInFlight.delete(key);
+    }
+  }
+
+  async skipRecurringRule(rule: RecurringRule): Promise<boolean> {
+    const key = `${rule.id}::${rule.next_date}`;
+    if (recurringActionInFlight.has(key)) return false;
+    recurringActionInFlight.add(key);
+
+    try {
+      const periodDate = rule.next_date.slice(0, 10);
+      if (this.user) {
+        const res = await fetch(`/api/recurring/${rule.id}/skip`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ expected_next_date: periodDate }),
+        });
+        if (!res.ok) {
+          const errBody = await res.json().catch(() => ({}));
+          throw new Error(errBody?.error ?? 'Gagal melewati jadwal berulang');
+        }
+        await this.fetchRecurringRules(true);
+        return true;
+      } else {
+        const nextDate = computeNextRecurringDate(periodDate, rule.day_of_month);
+        await db.recurring_rules.update(rule.id, { next_date: nextDate });
+        await this.fetchRecurringRules(true);
+        return true;
+      }
+    } catch (err) {
+      logger.error('[AppStore] Skip Recurring Error:', err);
+      throw err;
+    } finally {
+      recurringActionInFlight.delete(key);
     }
   }
 

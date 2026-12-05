@@ -14,6 +14,12 @@
       : null
   );
 
+  const categoryBudgetCount = $derived(
+    Array.isArray(appStore.budgets)
+      ? appStore.budgets.filter((b) => b.period === 'monthly' && Boolean(b.category_id)).length
+      : 0
+  );
+
   function formatCurrency(num: number): string {
     return new Intl.NumberFormat('id-ID').format(num);
   }
@@ -90,6 +96,11 @@
       </p>
     {:else}
       <p class="text-on-surface-variant text-sm mt-1">Tap untuk atur batas pengeluaran</p>
+    {/if}
+    {#if categoryBudgetCount > 0}
+      <p class="text-[11px] text-on-surface-variant/70 mt-1">
+        + {categoryBudgetCount} pos kategori diatur
+      </p>
     {/if}
   </div>
 
@@ -193,6 +204,15 @@
           {saving ? 'Menyimpan...' : 'Simpan Budget'}
         </button>
       </div>
+
+      <a
+        href="/profil/budgets"
+        onclick={() => (sheetOpen = false)}
+        class="w-full flex items-center justify-center gap-1.5 py-2.5 text-xs font-bold text-primary hover:underline"
+      >
+        <span>Atur budget per kategori</span>
+        <span class="material-symbols-outlined text-sm">arrow_forward</span>
+      </a>
     </div>
   </div>
 {/if}

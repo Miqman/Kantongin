@@ -61,6 +61,8 @@ export interface Transaction {
   to_wallet_id?: string | null;
   wallet?: Wallet | null;
   to_wallet?: Wallet | null;
+  recurring_id?: string | null;
+  recurring_date?: string | null;
   note: string;
   date: string;           // ISO date string: "YYYY-MM-DD"
   created_at: string;     // ISO datetime string
@@ -73,6 +75,32 @@ export interface Budget {
   category: Category | null;
   limit_amount: number;
   period: BudgetPeriod;
+}
+
+export interface RecurringRule {
+  id: string;
+  user_id: string | null;
+  wallet_id: string;
+  category_id: string;
+  category?: Category | null;
+  type: 'income' | 'expense';
+  amount: number;
+  note: string;
+  day_of_month: number;
+  next_date: string; // YYYY-MM-DD
+  is_active: boolean;
+  created_at?: string;
+}
+
+export interface RecurringRuleInput {
+  wallet_id: string;
+  category_id: string;
+  type: 'income' | 'expense';
+  amount: number;
+  note?: string;
+  day_of_month: number;
+  next_date: string;
+  is_active?: boolean;
 }
 
 export interface AppUser {

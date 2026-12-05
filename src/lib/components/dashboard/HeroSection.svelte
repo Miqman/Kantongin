@@ -2,6 +2,7 @@
   import { appStore } from '$lib/stores/app.svelte';
   import { getCycleBounds } from '$lib/cycle';
   import { computeFinancialSummary } from '$lib/wallet-helpers';
+  import { computeCategorySpendMap } from '$lib/budget-helpers';
   import { formatNumber } from '$lib/utils';
   import type { Transaction, WalletKind } from '$lib/types';
   import db from '$lib/db/dexie';
@@ -47,6 +48,7 @@
           totalBulanIni = data.totalBulanIni ?? 0;
           totalHariIni = data.totalHariIni ?? 0;
           growthBulanIni = data.growthBulanIni ?? 0;
+          appStore.cycleCategorySpend = data.categorySpend ?? {};
 
           const monthBudget = appStore.budgets
             .filter((b) => b.period === 'monthly' && !b.category_id)
@@ -82,6 +84,7 @@
           totalBulanIni = summary.totalBulanIni;
           totalHariIni = summary.totalHariIni;
           growthBulanIni = summary.growthBulanIni;
+          appStore.cycleCategorySpend = computeCategorySpendMap(monthTxs);
 
           const monthBudget = appStore.budgets
             .filter((b) => b.period === 'monthly' && !b.category_id)

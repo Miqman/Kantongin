@@ -482,6 +482,44 @@
       </a>
 
       <a
+        href="/profil/recurring"
+        class="p-5 flex items-center justify-between hover:bg-surface-container-high transition-colors cursor-pointer group border-b border-outline-variant/5"
+      >
+        <div class="flex items-center gap-4">
+          <span
+            class="material-symbols-outlined text-on-surface-variant group-hover:text-primary transition-colors"
+          >
+            event_upcoming
+          </span>
+          <span class="font-medium">Transaksi Berulang</span>
+        </div>
+        <span
+          class="material-symbols-outlined text-on-surface-variant text-sm group-hover:translate-x-0.5 transition-transform"
+        >
+          chevron_right
+        </span>
+      </a>
+
+      <a
+        href="/profil/budgets"
+        class="p-5 flex items-center justify-between hover:bg-surface-container-high transition-colors cursor-pointer group border-b border-outline-variant/5"
+      >
+        <div class="flex items-center gap-4">
+          <span
+            class="material-symbols-outlined text-on-surface-variant group-hover:text-primary transition-colors"
+          >
+            savings
+          </span>
+          <span class="font-medium">Budget & Pos Kategori</span>
+        </div>
+        <span
+          class="material-symbols-outlined text-on-surface-variant text-sm group-hover:translate-x-0.5 transition-transform"
+        >
+          chevron_right
+        </span>
+      </a>
+
+      <a
         href="/profil/categories"
         class="p-5 flex items-center justify-between hover:bg-surface-container-high transition-colors cursor-pointer group border-b border-outline-variant/5"
       >
