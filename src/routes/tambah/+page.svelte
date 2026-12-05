@@ -280,23 +280,13 @@
       ></div>
     </div>
 
-    <!-- AI Quick Input pills below amount (for expense/income) -->
+    <!-- Quick Input pills below amount (Voice local-first works for Guest too!) -->
     {#if transactionType !== "transfer"}
       <div class="flex justify-center items-center gap-3 mt-2">
+        <VoiceInputButton compact onPrefillForm={handleAIPrefill} />
         {#if appStore.user}
-          <VoiceInputButton compact onPrefillForm={handleAIPrefill} />
           <PhotoInputButton compact onPrefillForm={handleAIPrefill} />
         {:else}
-          <button
-            type="button"
-            onclick={() => (showLoginDialog = true)}
-            class="relative flex items-center gap-2 px-5 py-2.5 rounded-full border bg-primary/10 text-primary border-primary/20 hover:bg-primary/20 hover:border-primary/40 transition-all duration-200 cursor-pointer active:scale-95"
-            aria-label="Input suara — login diperlukan"
-          >
-            <span class="material-symbols-outlined text-base">mic</span>
-            <span class="text-xs font-bold tracking-wide">Input Suara</span>
-            <span class="material-symbols-outlined text-[14px] opacity-60 ml-0.5">lock</span>
-          </button>
           <button
             type="button"
             onclick={() => (showLoginDialog = true)}
@@ -554,11 +544,11 @@
         <span class="material-symbols-outlined text-2xl">lock</span>
       </div>
       <h3 class="font-headline font-bold text-lg text-on-surface">
-        Fitur AI Memerlukan Akun
+        Scan Foto Struk Memerlukan Akun
       </h3>
       <p class="text-xs text-on-surface-variant leading-relaxed">
-        Pencatatan pintar dengan suara & foto struk hanya tersedia untuk
-        pengguna terdaftar.
+        Scan foto struk berbasis Vision AI hanya tersedia untuk pengguna
+        terdaftar. Input suara sudah bisa digunakan langsung tanpa login.
       </p>
     </div>
     <div class="space-y-3">

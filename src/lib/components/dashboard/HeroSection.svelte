@@ -4,7 +4,7 @@
   import { computeFinancialSummary } from '$lib/wallet-helpers';
   import { computeCategorySpendMap } from '$lib/budget-helpers';
   import { formatNumber } from '$lib/utils';
-  import type { Transaction, WalletKind } from '$lib/types';
+  import type { Transaction } from '$lib/types';
   import db from '$lib/db/dexie';
 
   let showAllTime = $state(false);
@@ -16,12 +16,6 @@
   let totalHariIni = $state(0);
   let totalBulanIni = $state(0);
   let sisaBudget = $state(0);
-
-  function walletKindIcon(kind: WalletKind): string {
-    if (kind === 'bank') return 'account_balance';
-    if (kind === 'ewallet') return 'smartphone';
-    return 'payments';
-  }
 
   $effect(() => {
     if (appStore.isLoading) return;
@@ -159,47 +153,6 @@
     </p>
   {/if}
 </section>
-
-<!-- Wallets Strip -->
-{#if appStore.activeWallets.length > 0}
-  <section class="space-y-2.5">
-    <div class="flex justify-between items-center">
-      <h2 class="font-label text-[10px] font-bold uppercase tracking-[0.12em] text-on-surface-variant/70">
-        Dompet Anda
-      </h2>
-      <a
-        href="/profil/wallets"
-        class="text-[10px] font-semibold text-primary/80 hover:text-primary uppercase tracking-[0.1em] flex items-center gap-0.5"
-      >
-        Kelola
-        <span class="material-symbols-outlined text-[12px]">chevron_right</span>
-      </a>
-    </div>
-    <div class="flex gap-2.5 overflow-x-auto pb-1 scrollbar-hide">
-      {#each appStore.activeWallets as w (w.id)}
-        <a
-          href="/profil/wallets"
-          class="min-w-[148px] flex-shrink-0 p-3.5 rounded-2xl bg-surface-container-low border border-outline-variant/10 hover:bg-surface-container transition-colors flex flex-col gap-2"
-        >
-          <div class="flex items-center justify-between gap-2">
-            <span class="material-symbols-outlined text-primary text-[18px]">
-              {walletKindIcon(w.kind)}
-            </span>
-            <span class="text-[9px] font-bold uppercase tracking-wider text-on-surface-variant/50">
-              {w.kind === 'ewallet' ? 'E-Wallet' : w.kind === 'bank' ? 'Bank' : 'Tunai'}
-            </span>
-          </div>
-          <div>
-            <p class="text-xs font-semibold text-on-surface truncate">{w.name}</p>
-            <p class="font-headline text-sm font-extrabold text-on-surface amount-badge mt-0.5">
-              Rp {formatNumber(w.balance ?? w.initial_balance ?? 0)}
-            </p>
-          </div>
-        </a>
-      {/each}
-    </div>
-  </section>
-{/if}
 
 <!-- Bento Grid: Summary Cards -->
 <section class="grid grid-cols-2 md:grid-cols-3 gap-3">

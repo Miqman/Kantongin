@@ -31,34 +31,74 @@
 
   let dialog = $state<'edit' | 'delete' | null>(null);
 
-  // Touch swipe handling
+  // Touch swipe handling with vertical scroll lock
   let startX = 0;
+  let startY = 0;
   let currentX = $state(0);
-  let isSwiping = $state(false);
-  const swipeThreshold = 65;
+  let gestureMode = $state<'idle' | 'pending' | 'horizontal' | 'vertical'>('idle');
+  let suppressNextClick = false;
+
+  const DIRECTION_LOCK_SLOP = 14; // Jarak minimal sebelum menentukan scroll vs swipe
+  const HORIZONTAL_RATIO = 1.6;   // Gerakan X harus >= 1.6x Y agar dianggap swipe (bukan scroll miring)
+  const SWIPE_THRESHOLD = 90;     // Jarak geser tegas untuk memicu Edit / Hapus
+  const MAX_DRAG = 112;
 
   function handleTouchStart(e: TouchEvent) {
+    if (e.touches.length !== 1) {
+      gestureMode = 'idle';
+      currentX = 0;
+      return;
+    }
     startX = e.touches[0].clientX;
-    isSwiping = true;
+    startY = e.touches[0].clientY;
+    gestureMode = 'pending';
+    suppressNextClick = false;
   }
 
   function handleTouchMove(e: TouchEvent) {
-    if (!isSwiping) return;
-    const diff = e.touches[0].clientX - startX;
-    // Limit drag to [-100, 100]
-    currentX = Math.max(-100, Math.min(100, diff));
+    if (gestureMode === 'idle' || gestureMode === 'vertical' || e.touches.length !== 1) return;
+
+    const dx = e.touches[0].clientX - startX;
+    const dy = e.touches[0].clientY - startY;
+    const absX = Math.abs(dx);
+    const absY = Math.abs(dy);
+
+    if (gestureMode === 'pending') {
+      if (absX < DIRECTION_LOCK_SLOP && absY < DIRECTION_LOCK_SLOP) return;
+
+      if (absX > absY * HORIZONTAL_RATIO) {
+        gestureMode = 'horizontal';
+        suppressNextClick = true;
+      } else {
+        gestureMode = 'vertical';
+        currentX = 0;
+        return;
+      }
+    }
+
+    if (gestureMode === 'horizontal') {
+      // Kurangi deadzone agar geseran terasa halus tanpa loncat
+      const adjusted = dx > 0 ? Math.max(0, dx - DIRECTION_LOCK_SLOP) : Math.min(0, dx + DIRECTION_LOCK_SLOP);
+      currentX = Math.max(-MAX_DRAG, Math.min(MAX_DRAG, adjusted));
+    }
   }
 
   function handleTouchEnd() {
-    if (!isSwiping) return;
-    isSwiping = false;
-
-    if (currentX < -swipeThreshold) {
-      if (onDelete) dialog = 'delete';
-    } else if (currentX > swipeThreshold) {
-      if (onEdit) dialog = 'edit';
+    if (gestureMode === 'horizontal') {
+      if (currentX <= -SWIPE_THRESHOLD) {
+        if (onDelete) dialog = 'delete';
+      } else if (currentX >= SWIPE_THRESHOLD) {
+        if (onEdit) dialog = 'edit';
+      }
     }
+    gestureMode = 'idle';
     currentX = 0;
+  }
+
+  function handleTouchCancel() {
+    gestureMode = 'idle';
+    currentX = 0;
+    suppressNextClick = false;
   }
 
   let amountColor = $derived(
@@ -98,14 +138,19 @@
     ontouchstart={handleTouchStart}
     ontouchmove={handleTouchMove}
     ontouchend={handleTouchEnd}
+    ontouchcancel={handleTouchCancel}
     onclick={() => {
+      if (suppressNextClick) {
+        suppressNextClick = false;
+        return;
+      }
       // Click opens edit if available
       if (onEdit) dialog = 'edit';
     }}
     onkeydown={(e) => {
       if (e.key === 'Enter' && onEdit) dialog = 'edit';
     }}
-    style="transform: translateX({currentX}px); transition: {isSwiping ? 'none' : 'transform 0.2s ease'};"
+    style="transform: translateX({currentX}px); transition: {gestureMode === 'horizontal' ? 'none' : 'transform 0.2s ease'};"
     class="relative z-10 flex items-center justify-between px-3.5 py-3 bg-surface-container-lowest border border-outline-variant/10 rounded-2xl cursor-pointer select-none"
   >
     <div class="flex items-center gap-3">

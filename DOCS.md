@@ -41,8 +41,8 @@ Aplikasi mendukung dua mode kerja yang dikelola melalui `src/lib/stores/app.svel
 
 Didefinisikan di `src/routes/+page.svelte`:
 
-- **Saldo, Pertumbuhan Siklus & Strip Dompet (`HeroSection`):**
-  - Menampilkan saldo siklus berjalan berdasarkan tanggal gajian (`paydayDate`), tombol toggle ke total **Semua dompet**, persentase pertumbuhan dibanding siklus sebelumnya, serta strip horizontal saldo tiap dompet aktif.
+- **Saldo & Pertumbuhan Siklus (`HeroSection`):**
+  - Menampilkan saldo siklus berjalan berdasarkan tanggal gajian (`paydayDate`), tombol toggle ke total **Semua dompet**, serta persentase pertumbuhan dibanding siklus sebelumnya.
   - Menampilkan kartu pengeluaran **Hari ini**, pengeluaran **Siklus/Bulan ini**, dan **Sisa budget** bulanan.
 - **Pengingat Transaksi Berulang (`RecurringDueCard`):**
   - Menampilkan jadwal transaksi berulang aktif yang jatuh tempo sesuai tanggal lokal perangkat dengan tombol **Catat** dan **Lewati**.
@@ -63,8 +63,10 @@ Didefinisikan di `src/routes/tambah/+page.svelte`:
   - Pemilih tipe **Keluar** (`expense`), **Masuk** (`income`), dan **Transfer** (`transfer`), dengan nominal selalu tersimpan positif (`amount > 0`).
   - Pemilih dompet (atau dompet asal & tujuan + biaya admin opsional untuk transfer), grid kategori (disembunyikan untuk transfer), pemilih tanggal (`DatePickerModal`), serta catatan opsional (maks 255 karakter) dengan chip saran cepat.
   - Mode edit transaksi melalui query `?edit=<id>`.
-- **Input Suara AI (`VoiceInputButton` — khusus pengguna login):**
-  - Merekam ucapan dalam bahasa Indonesia (`id-ID`) lewat `SpeechRecognition` (dengan fallback input teks manual) dan mengekstrak transaksi via `POST /api/ai/parse-voice` (20 req/menit, transkrip maks 1.000 karakter).
+- **Input Suara Hybrid (`VoiceInputButton` + `src/lib/voice-parser.ts` — tersedia untuk Mode Tamu & Akun):**
+  - Merekam ucapan dalam bahasa Indonesia (`id-ID`) lewat `SpeechRecognition` (dengan fallback input teks manual).
+  - **Jalur utama (Lokal / Non-AI):** `parseVoiceLocally()` mengekstrak nominal (`25rb`, `5,5 juta`, `350.000`, `1 juta 500 ribu`, hingga angka terbilang seperti `seratus lima puluh ribu`), tanggal relatif/eksplisit (`kemarin`, `2 hari lalu`, `tanggal 5`), tipe (`income`/`expense`), dan catatan secara instan di browser tanpa kuota AI dan tetap jalan saat offline / Mode Tamu.
+  - **Fallback AI (khusus pengguna login):** Hanya memanggil `POST /api/ai/parse-voice` (20 req/menit) bila kalimat rumit (multi-item, patungan/aritmetika, atau nominal tidak jelas).
 - **Scan Foto Struk AI (`PhotoInputButton` — khusus pengguna login):**
   - Mendukung kamera langsung atau galeri, kompresi gambar di browser (maks dimensi `1024px`), dan ekstraksi via `POST /api/ai/parse-photo` (10 req/menit, JPEG/PNG/WebP/HEIC, base64 maks 2 MB).
 - **Konfirmasi & Multi-Provider AI (`AITransactionModal` & `src/lib/server/ai/index.ts`):**
@@ -147,5 +149,5 @@ Didefinisikan di `src/lib/budget-helpers.ts`, `src/routes/profil/budgets/+page.s
 - **Autentikasi:** Daftar, masuk, lupa/reset kata sandi via email, serta masuk dengan Google (`/api/auth/google`).
 - **Edit Profil (`EditProfileModal`):** Ubah nama tampilan (maks 50 karakter) dan unggah foto profil (file maks 5 MB, dikompresi/crop di browser menjadi WebP `256x256` ke bucket `avatars`) dengan *lightbox* pratinjau.
 - **13 Pilihan Tema (`src/lib/stores/theme.svelte.ts`):** *Slate Dark*, *Slate Light*, *Emerald Night*, *Rose Dusk*, *Violet Void*, *Amber Day*, *Ocean Deep*, *Forest*, *Sunset Glow*, *Arctic Frost*, *Lavender Mist*, *Cherry Blossom*, dan *Pink Leopard*.
-- **Navigasi & Landing Page:** `BottomNavBar` 5 tab (**Beranda**, **Tambah**, **Riwayat**, **Analisis**, **Profil**) serta halaman pengenalan & FAQ di `/landing`.
+- **Navigasi & Landing Page:** `BottomNavBar` floating pill 5 tab (**Beranda**, **Riwayat**, **Tambah** menonjol di tengah, **Analisis**, **Profil**) serta halaman pengenalan & FAQ di `/landing`.
 - **Keamanan HTTP & Rate Limiting:** Header keamanan standar di `src/hooks.server.ts` (`X-Frame-Options: DENY`, `X-Content-Type-Options: nosniff`, `Referrer-Policy`, `Permissions-Policy`) dan *rate limiting* pada endpoint AI serta batch transaksi.
