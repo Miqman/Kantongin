@@ -26,6 +26,19 @@ export interface HealthCheckResult {
 }
 
 export type BudgetPeriod = 'monthly' | 'weekly';
+export type WalletKind = 'cash' | 'bank' | 'ewallet';
+export type TransactionType = 'income' | 'expense' | 'transfer';
+
+export interface Wallet {
+  id: string;
+  user_id: string | null;
+  name: string;
+  kind: WalletKind;
+  initial_balance: number;
+  is_archived: boolean;
+  created_at?: string;
+  balance?: number;
+}
 
 export interface Category {
   id: string;
@@ -39,9 +52,15 @@ export interface Category {
 export interface Transaction {
   id: string;
   user_id: string | null;
+  client_id?: string;
+  type: TransactionType;
   amount: number;
-  category_id: string;
+  category_id: string | null;
   category: Category | null;
+  wallet_id: string;
+  to_wallet_id?: string | null;
+  wallet?: Wallet | null;
+  to_wallet?: Wallet | null;
   note: string;
   date: string;           // ISO date string: "YYYY-MM-DD"
   created_at: string;     // ISO datetime string
@@ -68,10 +87,21 @@ export interface AppUser {
 // ─────────────────────────────────────────────────────────────────────────────
 
 export interface TransactionInput {
+  type: TransactionType;
   amount: number;
-  category_id: string;
+  category_id: string | null;
+  wallet_id: string;
+  to_wallet_id?: string | null;
   note?: string;
   date: string;
+  client_id?: string;
+}
+
+export interface WalletInput {
+  name: string;
+  kind: WalletKind;
+  initial_balance?: number;
+  is_archived?: boolean;
 }
 
 export interface CategoryInput {

@@ -12,6 +12,7 @@
     onEditInForm?: (prefill: {
       amount: string;
       categoryId: string;
+      walletId?: string;
       note: string;
       date: string;
       transactionType: 'expense' | 'income';
@@ -29,6 +30,7 @@
 
   let saveMode = $state<'total' | 'items'>('total');
   let selectedCategory = $state('');
+  let selectedWallet = $state('');
   let isSaving = $state(false);
   let lastResult = $state<ParsedTransaction | null>(null);
 
@@ -89,10 +91,12 @@
     if (open && result && result !== lastResult) {
       lastResult = result;
       selectedCategory = defaultCatId;
+      selectedWallet = appStore.primaryWalletId;
     }
     if (!open) {
       lastResult = null;
       selectedCategory = '';
+      selectedWallet = '';
     }
   });
 
@@ -101,12 +105,14 @@
     isSaving = true;
     try {
       const type = result.transaction_type ?? (result.amount < 0 ? 'income' : 'expense');
-      const finalAmount = type === 'income' ? -Math.abs(result.amount) : Math.abs(result.amount);
       const catId = selectedCategory || appStore.categories[0]?.id || '';
+      const walletId = selectedWallet || appStore.primaryWalletId;
 
       await appStore.addTransaction({
-        amount: finalAmount,
+        type,
+        amount: Math.abs(result.amount),
         category_id: catId,
+        wallet_id: walletId,
         note: result.note ?? 'Transaksi AI',
         date: result.date ?? new Date().toISOString().slice(0, 10),
       });
@@ -125,10 +131,12 @@
     const type = result.transaction_type ?? (result.amount && result.amount < 0 ? 'income' : 'expense');
     const absAmount = result.amount != null ? String(Math.abs(result.amount)) : '';
     const catId = selectedCategory || appStore.categories[0]?.id || '';
+    const walletId = selectedWallet || appStore.primaryWalletId;
 
     onEditInForm?.({
       amount: absAmount,
       categoryId: catId,
+      walletId,
       note: result.note ?? '',
       date: result.date ?? new Date().toISOString().slice(0, 10),
       transactionType: type,
@@ -227,6 +235,24 @@
               {/each}
             </select>
           </div>
+
+          <!-- Wallet Selection -->
+          {#if appStore.activeWallets.length > 0}
+            <div class="space-y-1.5">
+              <label for="modal-wallet-select" class="text-[10px] font-semibold text-on-surface-variant uppercase tracking-wider block">
+                Pilih Dompet
+              </label>
+              <select
+                id="modal-wallet-select"
+                bind:value={selectedWallet}
+                class="w-full bg-surface-container rounded-xl p-3 text-sm text-on-surface font-medium outline-none border border-outline-variant/10 focus:ring-2 focus:ring-primary/20"
+              >
+                {#each appStore.activeWallets as w}
+                  <option value={w.id}>{w.name}</option>
+                {/each}
+              </select>
+            </div>
+          {/if}
         {/if}
       </div>
 

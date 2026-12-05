@@ -8,17 +8,16 @@
   import { historyFilters, dateFilterToRange } from '$lib/stores/filters.svelte';
   import { appStore } from '$lib/stores/app.svelte';
   import { toast } from '$lib/stores/toast.svelte';
+  import { resolveTxType, txAbsAmount } from '$lib/wallet-helpers';
   import db from '$lib/db/dexie';
   import type { Transaction } from '$lib/types';
 
-  // Page-level transaction state for history view
   let transactions = $state<Transaction[]>([]);
   let isLoading = $state(true);
   let isLoadingMore = $state(false);
   let hasMore = $state(false);
   let nextCursor = $state<string | null>(null);
 
-  // Debounced search query to prevent spamming server API on every keystroke
   let debouncedSearch = $state(historyFilters.searchQuery);
 
   $effect(() => {
@@ -40,6 +39,7 @@
     if (range.end) p.set('end_date', range.end);
     if (historyFilters.type !== 'ALL') p.set('type', historyFilters.type);
     if (historyFilters.categoryId !== 'ALL') p.set('category_id', historyFilters.categoryId);
+    if (historyFilters.walletId !== 'ALL') p.set('wallet_id', historyFilters.walletId);
     if (debouncedSearch.trim()) p.set('search', debouncedSearch.trim());
     if (cursor) p.set('cursor', cursor);
     return `/api/transactions?${p.toString()}`;
@@ -55,50 +55,59 @@
 
     try {
       if (appStore.user) {
-        // Logged-in mode: server-side query with active filters
         const res = await fetch(buildApiUrl());
         if (!res.ok) throw new Error('Gagal memuat transaksi');
         const json = await res.json();
         if (reqId !== fetchRequestId) return;
 
-        transactions = json.data ?? [];
+        transactions = (json.data ?? []).map((tx: Transaction) => ({
+          ...tx,
+          type: resolveTxType(tx),
+          amount: txAbsAmount(tx),
+        }));
         nextCursor = json.nextCursor ?? null;
         hasMore = json.hasMore ?? false;
       } else {
-        // Guest mode: Dexie local IndexedDB
         const all = await db.transactions.orderBy('date').reverse().toArray();
         if (reqId !== fetchRequestId) return;
 
         const catMap = appStore.categoryMap;
         let list: Transaction[] = all.map((tx) => ({
           ...tx,
-          category: catMap.get(tx.category_id) ?? null,
+          type: resolveTxType(tx),
+          amount: txAbsAmount(tx),
+          wallet_id: tx.wallet_id || appStore.primaryWalletId,
+          to_wallet_id: tx.to_wallet_id ?? null,
+          category: tx.category_id ? (catMap.get(tx.category_id) ?? null) : null,
         }));
 
-        // Type filter
-        if (historyFilters.type === 'income') {
-          list = list.filter((t) => Number(t.amount) < 0);
-        } else if (historyFilters.type === 'expense') {
-          list = list.filter((t) => Number(t.amount) > 0);
+        if (historyFilters.type !== 'ALL') {
+          list = list.filter((t) => resolveTxType(t) === historyFilters.type);
         }
 
-        // Category filter
         if (historyFilters.categoryId !== 'ALL') {
           list = list.filter((t) => t.category_id === historyFilters.categoryId);
         }
 
-        // Date range filter
-        const range = dateFilterToRange(historyFilters.dateFilter);
-        if (range.start) list = list.filter((t) => t.date >= range.start!);
-        if (range.end) list = list.filter((t) => t.date <= range.end!);
+        if (historyFilters.walletId !== 'ALL') {
+          list = list.filter(
+            (t) =>
+              t.wallet_id === historyFilters.walletId ||
+              t.to_wallet_id === historyFilters.walletId
+          );
+        }
 
-        // Search query
+        const range = dateFilterToRange(historyFilters.dateFilter);
+        if (range.start) list = list.filter((t) => t.date.slice(0, 10) >= range.start!);
+        if (range.end) list = list.filter((t) => t.date.slice(0, 10) <= range.end!);
+
         if (debouncedSearch.trim()) {
           const q = debouncedSearch.trim().toLowerCase();
           list = list.filter(
             (t) =>
               (t.note && t.note.toLowerCase().includes(q)) ||
-              ((t.category?.name || catMap.get(t.category_id)?.name)?.toLowerCase().includes(q))
+              (t.category?.name?.toLowerCase().includes(q)) ||
+              (t.category_id && catMap.get(t.category_id)?.name?.toLowerCase().includes(q))
           );
         }
 
@@ -122,7 +131,11 @@
       const res = await fetch(buildApiUrl(nextCursor));
       if (!res.ok) throw new Error('Gagal memuat lebih banyak');
       const json = await res.json();
-      const newItems: Transaction[] = json.data ?? [];
+      const newItems: Transaction[] = (json.data ?? []).map((tx: Transaction) => ({
+        ...tx,
+        type: resolveTxType(tx),
+        amount: txAbsAmount(tx),
+      }));
 
       const existingIds = new Set(transactions.map((t) => t.id));
       const deduped = newItems.filter((t) => !existingIds.has(t.id));
@@ -137,10 +150,10 @@
     }
   }
 
-  // Reactive trigger on filter or auth state change
   $effect(() => {
     debouncedSearch;
     historyFilters.categoryId;
+    historyFilters.walletId;
     historyFilters.dateFilter;
     historyFilters.type;
     appStore.user;
@@ -149,21 +162,22 @@
     loadTransactions();
   });
 
-  // Group by date
   let groupedTransactions = $derived.by(() => {
     const groups: { date: string; displayDate: string; totalExpense: number; items: Transaction[] }[] = [];
     const map = new Map<string, Transaction[]>();
 
     transactions.forEach((t) => {
-      const arr = map.get(t.date) || [];
+      const dateKey = t.date.slice(0, 10);
+      const arr = map.get(dateKey) || [];
       arr.push(t);
-      map.set(t.date, arr);
+      map.set(dateKey, arr);
     });
 
     for (const [dateStr, items] of map.entries()) {
+      // Hanya jumlahkan pengeluaran (transfer tidak dihitung sebagai pengeluaran harian)
       const totalExpense = items
-        .filter((t) => Number(t.amount) > 0)
-        .reduce((sum, t) => sum + Number(t.amount), 0);
+        .filter((t) => resolveTxType(t) === 'expense')
+        .reduce((sum, t) => sum + txAbsAmount(t), 0);
 
       const d = new Date(dateStr);
       const displayDate = d.toLocaleDateString('id-ID', {
@@ -230,13 +244,26 @@
       {/if}
     </div>
 
-    <!-- Filter Buttons (Category, Date, Type) -->
+    <!-- Filter Buttons (Category, Wallet, Date, Type) -->
     <div class="flex flex-wrap items-center gap-2">
       <CategoryFilterPicker
         value={historyFilters.categoryId}
         categories={appStore.categories}
         onChange={(id) => (historyFilters.categoryId = id)}
       />
+
+      {#if appStore.wallets.length > 1}
+        <select
+          aria-label="Filter dompet"
+          bind:value={historyFilters.walletId}
+          class="px-3 py-1.5 rounded-full bg-surface-container-low border border-outline-variant/15 text-xs font-semibold text-on-surface outline-none cursor-pointer"
+        >
+          <option value="ALL">Semua Dompet</option>
+          {#each appStore.wallets as w (w.id)}
+            <option value={w.id}>{w.name}</option>
+          {/each}
+        </select>
+      {/if}
 
       <DateFilterPicker
         value={historyFilters.dateFilter}
@@ -265,6 +292,13 @@
           class="px-2.5 py-1 rounded-full transition-colors cursor-pointer {historyFilters.type === 'income' ? 'bg-surface shadow text-secondary' : 'text-on-surface-variant/70'}"
         >
           Masuk
+        </button>
+        <button
+          type="button"
+          onclick={() => (historyFilters.type = 'transfer')}
+          class="px-2.5 py-1 rounded-full transition-colors cursor-pointer {historyFilters.type === 'transfer' ? 'bg-surface shadow text-on-surface' : 'text-on-surface-variant/70'}"
+        >
+          Transfer
         </button>
       </div>
     </div>
@@ -297,17 +331,31 @@
           <!-- Items in group -->
           <div class="space-y-2">
             {#each group.items as trx (trx.id)}
-              {@const isIncome = Number(trx.amount) < 0}
-              {@const absoluteAmountStr = Math.abs(Number(trx.amount)).toLocaleString('id-ID')}
+              {@const txType = resolveTxType(trx)}
+              {@const isIncome = txType === 'income'}
+              {@const isTransfer = txType === 'transfer'}
+              {@const absoluteAmountStr = txAbsAmount(trx).toLocaleString('id-ID')}
+              {@const fromWalletName = appStore.walletMap.get(trx.wallet_id)?.name}
+              {@const toWalletName = trx.to_wallet_id ? appStore.walletMap.get(trx.to_wallet_id)?.name : undefined}
+              {@const transferLabel = fromWalletName && toWalletName ? `${fromWalletName} → ${toWalletName}` : 'Transfer antar dompet'}
               <TransactionItem
                 id={trx.id}
-                icon={trx.category?.icon || 'payments'}
-                category={trx.category?.name || 'Tanpa Kategori'}
-                vendor={trx.note || 'Transaksi biasa'}
-                amount={isIncome ? `+ Rp ${absoluteAmountStr}` : `- Rp ${absoluteAmountStr}`}
+                icon={isTransfer ? 'swap_horiz' : trx.category?.icon || 'payments'}
+                category={isTransfer ? 'Transfer' : trx.category?.name || 'Tanpa Kategori'}
+                vendor={isTransfer
+                  ? trx.note ? `${transferLabel} • ${trx.note}` : transferLabel
+                  : appStore.wallets.length > 1 && fromWalletName
+                    ? `${fromWalletName}${trx.note ? ` • ${trx.note}` : ''}`
+                    : trx.note || 'Transaksi biasa'}
+                amount={isTransfer
+                  ? `Rp ${absoluteAmountStr}`
+                  : isIncome
+                    ? `+ Rp ${absoluteAmountStr}`
+                    : `- Rp ${absoluteAmountStr}`}
                 date={new Date(trx.date).toLocaleDateString('id-ID', { day: '2-digit', month: 'short' })}
-                isIncome={isIncome}
-                iconColorClass={isIncome ? 'text-secondary' : 'text-primary'}
+                {isIncome}
+                {isTransfer}
+                iconColorClass={isTransfer ? 'text-on-surface-variant' : isIncome ? 'text-secondary' : 'text-primary'}
                 onEdit={() => handleEdit(trx.id)}
                 onDelete={() => handleDelete(trx.id)}
               />
@@ -344,4 +392,3 @@
 </main>
 
 <BottomNavBar />
-

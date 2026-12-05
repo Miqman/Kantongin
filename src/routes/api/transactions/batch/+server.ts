@@ -11,7 +11,7 @@ export const POST: RequestHandler = async (event) => {
     }
 
     const ip = getClientIp(event);
-    const rl = rateLimit(`transactions-batch:${user.id}:${ip}`, { limit: 5, windowMs: 60_000 });
+    const rl = rateLimit(`transactions-batch:${user.id}:${ip}`, { limit: 20, windowMs: 60_000 });
     if (!rl.success) {
       return json(
         { error: 'Terlalu banyak permintaan. Coba lagi dalam 1 menit.' },
@@ -30,19 +30,30 @@ export const POST: RequestHandler = async (event) => {
     }
 
     const { transactions } = parsed.data;
+    const nowIso = new Date().toISOString();
 
-    const dataToInsert = transactions.map((t) => ({
-      user_id: user.id,
-      amount: t.amount,
-      category_id: t.category_id,
-      note: t.note ?? '',
-      date: t.date,
-      created_at: new Date().toISOString(),
-    }));
+    const dataToInsert = transactions.map((t) => {
+      const resolvedType = t.type ?? (t.amount < 0 ? 'income' : 'expense');
+      return {
+        user_id: user.id,
+        client_id: t.client_id ?? null,
+        type: resolvedType,
+        amount: Math.abs(t.amount),
+        category_id: resolvedType === 'transfer' ? null : (t.category_id ?? null),
+        wallet_id: t.wallet_id,
+        to_wallet_id: resolvedType === 'transfer' ? (t.to_wallet_id ?? null) : null,
+        note: t.note ?? '',
+        date: t.date,
+        created_at: t.created_at ?? nowIso,
+      };
+    });
 
     const { data, error: dbError } = await event.locals.supabase
       .from('transactions')
-      .insert(dataToInsert)
+      .upsert(dataToInsert, {
+        onConflict: 'user_id,client_id',
+        ignoreDuplicates: true,
+      })
       .select('id');
 
     if (dbError) {
@@ -56,4 +67,3 @@ export const POST: RequestHandler = async (event) => {
     return json({ error: 'Internal Server Error' }, { status: 500 });
   }
 };
-

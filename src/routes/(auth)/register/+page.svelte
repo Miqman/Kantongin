@@ -43,7 +43,7 @@
       if (data.user) {
         appStore.setUser(data.user);
         await syncGuestToCloud().catch(console.error);
-        await appStore.fetchData({ force: true });
+        await Promise.all([appStore.fetchCategories(true), appStore.fetchData({ force: true })]);
         message = 'Berhasil mendaftar! Mengalihkan...';
         setTimeout(() => goto('/'), 1000);
       } else {

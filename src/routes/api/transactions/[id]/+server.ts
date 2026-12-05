@@ -1,5 +1,7 @@
 import { json } from '@sveltejs/kit';
 import type { RequestHandler } from './$types';
+import { transactionSchema } from '$lib/schemas/transaction';
+import { resolveTxType, txAbsAmount } from '$lib/wallet-helpers';
 
 export const PUT: RequestHandler = async (event) => {
   try {
@@ -14,11 +16,30 @@ export const PUT: RequestHandler = async (event) => {
     }
 
     const body = await event.request.json();
-    const { amount, category_id, note, date } = body;
+    const parsed = transactionSchema.safeParse(body);
+
+    if (!parsed.success) {
+      return json(
+        { error: 'Validasi gagal', details: parsed.error.flatten().fieldErrors },
+        { status: 400 }
+      );
+    }
+
+    const { amount, category_id, wallet_id, to_wallet_id, note, date } = parsed.data;
+    const resolvedType = parsed.data.type ?? (amount < 0 ? 'income' : 'expense');
+    const normalizedAmount = Math.abs(amount);
 
     const { data: transaction, error: dbError } = await event.locals.supabase
       .from('transactions')
-      .update({ amount, category_id, note, date })
+      .update({
+        type: resolvedType,
+        amount: normalizedAmount,
+        category_id: resolvedType === 'transfer' ? null : (category_id ?? null),
+        wallet_id,
+        to_wallet_id: resolvedType === 'transfer' ? (to_wallet_id ?? null) : null,
+        note: note ?? '',
+        date,
+      })
       .eq('id', id)
       .eq('user_id', user.id)
       .select('*, category:categories(*)')
@@ -33,7 +54,11 @@ export const PUT: RequestHandler = async (event) => {
       return json({ error: 'Not found or forbidden' }, { status: 404 });
     }
 
-    return json(transaction);
+    return json({
+      ...transaction,
+      type: resolveTxType(transaction),
+      amount: txAbsAmount(transaction),
+    });
   } catch (err) {
     console.error('[/api/transactions/[id] PUT] Server Error:', err);
     return json({ error: 'Internal Server Error' }, { status: 500 });
@@ -69,4 +94,3 @@ export const DELETE: RequestHandler = async (event) => {
     return json({ error: 'Internal Server Error' }, { status: 500 });
   }
 };
-

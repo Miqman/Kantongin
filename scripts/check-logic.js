@@ -2,6 +2,18 @@ import assert from 'node:assert';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import {
+  MIGRATION_BATCH_SIZE,
+  chunkArray,
+  planBudgetMigration,
+  planCategoryMigration,
+} from '../src/lib/sync-helpers.ts';
+import {
+  computeFinancialSummary,
+  computeWalletBalances,
+  planWalletMigration,
+  resolveTxType,
+} from '../src/lib/wallet-helpers.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -125,4 +137,104 @@ assert.strictEqual(formatRupiah(50000).replace(/\s/g, ' '), 'Rp 50.000');
 assert.strictEqual(formatRupiah(-1250000).replace(/\s/g, ' '), '-Rp 1.250.000');
 
 console.log('✓ Verified Currency formatters.\n');
+
+// ── Check 4: Stage 1 Guest Migration Chunking & Deduplication ───────────────
+console.log('[Check 4] Testing Stage 1 guest migration chunking & deduplication...');
+
+const items120 = Array.from({ length: 120 }, (_, i) => i + 1);
+const chunks = chunkArray(items120, MIGRATION_BATCH_SIZE);
+assert.deepStrictEqual(
+  chunks.map((c) => c.length),
+  [50, 50, 20]
+);
+assert.throws(() => chunkArray(items120, 0));
+
+const catPlan = planCategoryMigration(
+  [
+    { id: 'loc-def', name: 'Makan & Minum', icon: 'restaurant', color: '#ff9800', is_default: true },
+    { id: 'loc-exist', name: ' Kopi ', icon: 'coffee', color: '#111111', is_default: false },
+    { id: 'loc-new-1', name: 'Olahraga', icon: 'fitness_center', color: '#222222', is_default: false },
+    { id: 'loc-new-dup', name: 'olahraga', icon: 'fitness_center', color: '#222222', is_default: false },
+  ],
+  [
+    { id: 'srv-makan', name: 'Makan & Minum' },
+    { id: 'srv-kopi', name: 'Kopi' },
+  ]
+);
+
+assert.strictEqual(catPlan.categoryIdMap.get('loc-def'), 'srv-makan');
+assert.strictEqual(catPlan.categoryIdMap.get('loc-exist'), 'srv-kopi');
+assert.strictEqual(catPlan.customCatsToCreate.length, 1);
+assert.strictEqual(catPlan.customCatsToCreate[0].localId, 'loc-new-1');
+assert.strictEqual(catPlan.duplicateLocalToPrimary.get('loc-new-dup'), 'loc-new-1');
+
+const simulatedServerMap = new Map(catPlan.categoryIdMap);
+simulatedServerMap.set('loc-new-1', 'srv-olahraga');
+
+const budgetsToCreate = planBudgetMigration(
+  [
+    { category_id: null, limit_amount: 3000000, period: 'monthly' },
+    { category_id: 'loc-new-1', limit_amount: 500000, period: 'monthly' },
+    { category_id: 'loc-new-1', limit_amount: 600000, period: 'monthly' },
+  ],
+  [{ category_id: null, limit_amount: 2500000, period: 'monthly' }],
+  simulatedServerMap
+);
+
+assert.strictEqual(budgetsToCreate.length, 1);
+assert.strictEqual(budgetsToCreate[0].category_id, 'srv-olahraga');
+assert.strictEqual(budgetsToCreate[0].limit_amount, 500000);
+
+console.log('✓ Verified Stage 1 chunking & category/budget deduplication.\n');
+
+// ── Check 5: Stage 2 Multi-Wallet Balances, Transfer Exclusion & Dedup ──────
+console.log('[Check 5] Testing Stage 2 multi-wallet balances & transfer exclusion...');
+
+const testWallets = [
+  { id: 'w-cash', name: 'Dompet Utama', kind: 'cash', initial_balance: 1_000_000, is_archived: false },
+  { id: 'w-bank', name: 'BCA', kind: 'bank', initial_balance: 5_000_000, is_archived: false },
+];
+const testTxs = [
+  { type: 'income', amount: 2_000_000, wallet_id: 'w-bank', to_wallet_id: null, date: '2026-12-01' },
+  { type: 'expense', amount: 300_000, wallet_id: 'w-cash', to_wallet_id: null, date: '2026-12-05' },
+  { type: 'transfer', amount: 1_500_000, wallet_id: 'w-bank', to_wallet_id: 'w-cash', date: '2026-12-05' },
+  // Legacy signed income row without explicit type
+  { amount: -500_000, wallet_id: 'w-cash', date: '2026-11-15' },
+];
+
+assert.strictEqual(resolveTxType(testTxs[3]), 'income');
+
+const walletBalances = computeWalletBalances(testWallets, testTxs);
+const cashBal = walletBalances.find((w) => w.id === 'w-cash').balance;
+const bankBal = walletBalances.find((w) => w.id === 'w-bank').balance;
+assert.strictEqual(cashBal, 1_000_000 - 300_000 + 1_500_000 + 500_000); // 2,700,000
+assert.strictEqual(bankBal, 5_000_000 + 2_000_000 - 1_500_000); // 5,500,000
+
+const summary = computeFinancialSummary(
+  testTxs,
+  testTxs.slice(0, 3),
+  [testTxs[3]],
+  '2026-12-05',
+  testWallets
+);
+// Total balance must match sum of wallet balances (8,200,000) and transfer must NOT count as expense/income
+assert.strictEqual(summary.totalDanaAllTime, cashBal + bankBal);
+assert.strictEqual(summary.totalBulanIni, 300_000);
+assert.strictEqual(summary.totalHariIni, 300_000);
+assert.strictEqual(summary.totalDanaBulanIni, 2_000_000 - 300_000);
+
+const wPlan = planWalletMigration(
+  [
+    { id: 'lw-1', name: 'dompet utama ', kind: 'cash', initial_balance: 0, is_archived: false },
+    { id: 'lw-2', name: 'GoPay', kind: 'ewallet', initial_balance: 200_000, is_archived: false },
+    { id: 'lw-3', name: 'gopay', kind: 'ewallet', initial_balance: 0, is_archived: false },
+  ],
+  [{ id: 'sw-1', name: 'Dompet Utama' }]
+);
+assert.strictEqual(wPlan.walletIdMap.get('lw-1'), 'sw-1');
+assert.strictEqual(wPlan.walletsToCreate.length, 1);
+assert.strictEqual(wPlan.walletsToCreate[0].localId, 'lw-2');
+assert.strictEqual(wPlan.duplicateLocalToPrimary.get('lw-3'), 'lw-2');
+
+console.log('✓ Verified Stage 2 multi-wallet balances, transfer exclusion & migration dedup.\n');
 console.log('ALL SELF-CHECKS PASSED SUCCESSFULLY!');

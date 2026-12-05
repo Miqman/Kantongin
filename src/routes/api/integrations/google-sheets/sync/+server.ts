@@ -60,6 +60,7 @@ export const POST: RequestHandler = async (event) => {
         .from('transactions')
         .select('*, category:categories(*)')
         .eq('user_id', user.id)
+        .neq('type', 'transfer')
         .order('date', { ascending: false }),
       event.locals.supabase
         .from('categories')

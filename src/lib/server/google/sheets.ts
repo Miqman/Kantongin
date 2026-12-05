@@ -479,11 +479,17 @@ export async function fullSync(
     range: `Transaksi!A${DATA_START_ROW}:E`
   });
 
-  if (transactions.length === 0) return;
+  const nonTransferTxs = transactions.filter((tx) => {
+    const txType = tx.type ?? (tx.to_wallet_id ? 'transfer' : Number(tx.amount) < 0 ? 'income' : 'expense');
+    return txType !== 'transfer';
+  });
 
-  const rows = transactions.map(tx => {
+  if (nonTransferTxs.length === 0) return;
+
+  const rows = nonTransferTxs.map(tx => {
     const amount = Math.abs(Number(tx.amount));
-    const type = Number(tx.amount) < 0 ? 'Pemasukan' : 'Pengeluaran';
+    const txType = tx.type ?? (Number(tx.amount) < 0 ? 'income' : 'expense');
+    const type = txType === 'income' ? 'Pemasukan' : 'Pengeluaran';
     const date = new Date(tx.date).toLocaleDateString('id-ID', {
       year: 'numeric', month: '2-digit', day: '2-digit'
     });
@@ -665,14 +671,20 @@ export async function appendTransactionRows(
   spreadsheetId: string,
   transactions: any[]
 ) {
-  if (transactions.length === 0) return;
+  const nonTransferTxs = transactions.filter((tx) => {
+    const txType = tx.type ?? (tx.to_wallet_id ? 'transfer' : Number(tx.amount) < 0 ? 'income' : 'expense');
+    return txType !== 'transfer';
+  });
+
+  if (nonTransferTxs.length === 0) return;
 
   const auth = getAuthenticatedClient(accessToken);
   const sheets = google.sheets({ version: 'v4', auth });
 
-  const rows = transactions.map(tx => {
+  const rows = nonTransferTxs.map(tx => {
     const amount = Math.abs(Number(tx.amount));
-    const type = Number(tx.amount) < 0 ? 'Pemasukan' : 'Pengeluaran';
+    const txType = tx.type ?? (Number(tx.amount) < 0 ? 'income' : 'expense');
+    const type = txType === 'income' ? 'Pemasukan' : 'Pengeluaran';
     const date = new Date(tx.date).toLocaleDateString('id-ID', {
       year: 'numeric', month: '2-digit', day: '2-digit'
     });

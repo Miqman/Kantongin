@@ -1,5 +1,6 @@
 <script lang="ts">
   import { appStore } from '$lib/stores/app.svelte';
+  import { resolveTxType, txAbsAmount } from '$lib/wallet-helpers';
 
   interface DayData {
     dateStr: string;
@@ -25,14 +26,16 @@
     });
 
     appStore.transactions.forEach((trx) => {
+      const txType = resolveTxType(trx);
+      if (txType === 'transfer') return;
       const dateStr = new Date(trx.date).toLocaleDateString('en-CA');
       const idx = last7.findIndex((d) => d.dateStr === dateStr);
       if (idx === -1) return;
-      const amt = Number(trx.amount);
-      if (amt > 0) {
+      const amt = txAbsAmount(trx);
+      if (txType === 'expense') {
         last7[idx].pengeluaran += amt;
       } else {
-        last7[idx].pemasukan += Math.abs(amt);
+        last7[idx].pemasukan += amt;
       }
     });
 
