@@ -11,7 +11,7 @@
 
 <TopAppBar />
 
-<main id="main-content" class="px-5 pt-6 pb-24 max-w-2xl mx-auto space-y-8">
+<main id="main-content" class="px-5 pt-6 pb-28 max-w-2xl mx-auto space-y-8">
   <HeroSection />
   <GuestMigrationBanner />
   <RecurringDueCard />

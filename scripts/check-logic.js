@@ -31,6 +31,7 @@ import {
   computeCycleAnalysis,
   getPaydayCycleByOffset,
 } from '../src/lib/analytics.ts';
+import { parseVoiceLocally } from '../src/lib/voice-parser.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -421,4 +422,60 @@ assert.strictEqual(emptyRes.trend6Cycles.length, 6);
 assert.strictEqual(emptyRes.topExpenses.length, 0);
 
 console.log('✓ Verified Stage 5 cycle analytics aggregation & empty cycle handling.\n');
+
+// ── Check 9: Hybrid Local Voice Parser (Non-AI + AI Fallback Triggers) ──────
+console.log('[Check 9] Testing local Indonesian voice parser & AI fallback triggers...');
+
+const voiceCats = ['Makan & Minum', 'Transportasi', 'Belanja', 'Tagihan', 'Hiburan', 'Gaji'];
+
+const v1 = parseVoiceLocally('beli kopi 25rb', voiceCats, '2026-12-05');
+assert.strictEqual(v1.needsAiFallback, false);
+assert.strictEqual(v1.parsed.amount, 25_000);
+assert.strictEqual(v1.parsed.transaction_type, 'expense');
+assert.strictEqual(v1.parsed.date, '2026-12-05');
+
+const v2 = parseVoiceLocally('gaji bulan ini 5,5 juta', voiceCats, '2026-12-05');
+assert.strictEqual(v2.needsAiFallback, false);
+assert.strictEqual(v2.parsed.amount, 5_500_000);
+assert.strictEqual(v2.parsed.transaction_type, 'income');
+
+const v3 = parseVoiceLocally('bensin 50 ribu kemarin', voiceCats, '2026-12-05');
+assert.strictEqual(v3.needsAiFallback, false);
+assert.strictEqual(v3.parsed.amount, 50_000);
+assert.strictEqual(v3.parsed.date, '2026-12-04');
+
+const v4 = parseVoiceLocally('bayar wifi 350.000 tanggal 3', voiceCats, '2026-12-05');
+assert.strictEqual(v4.needsAiFallback, false);
+assert.strictEqual(v4.parsed.amount, 350_000);
+assert.strictEqual(v4.parsed.date, '2026-12-03');
+
+const v5 = parseVoiceLocally('makan siang seratus lima puluh ribu', voiceCats, '2026-12-05');
+assert.strictEqual(v5.needsAiFallback, false);
+assert.strictEqual(v5.parsed.amount, 150_000);
+assert.strictEqual(
+  parseVoiceLocally('belanja dua ratus tujuh puluh lima ribu', voiceCats, '2026-12-05').parsed.amount,
+  275_000
+);
+assert.strictEqual(
+  parseVoiceLocally('nabung setengah juta', voiceCats, '2026-12-05').parsed.amount,
+  500_000
+);
+
+const v6 = parseVoiceLocally('transfer masuk 1 juta 500 ribu', voiceCats, '2026-12-05');
+assert.strictEqual(v6.needsAiFallback, false);
+assert.strictEqual(v6.parsed.amount, 1_500_000);
+assert.strictEqual(v6.parsed.transaction_type, 'income');
+
+const v7 = parseVoiceLocally('terima bonus 500k 2 hari lalu', voiceCats, '2026-12-05');
+assert.strictEqual(v7.needsAiFallback, false);
+assert.strictEqual(v7.parsed.amount, 500_000);
+assert.strictEqual(v7.parsed.transaction_type, 'income');
+assert.strictEqual(v7.parsed.date, '2026-12-03');
+
+// Complex / multi-item / missing amount should trigger AI fallback
+assert.strictEqual(parseVoiceLocally('kopi 25rb sama roti 15rb', voiceCats, '2026-12-05').needsAiFallback, true);
+assert.strictEqual(parseVoiceLocally('beli 2 kopi masing-masing 28 ribu patungan berdua', voiceCats, '2026-12-05').needsAiFallback, true);
+assert.strictEqual(parseVoiceLocally('beli kopi di cafe', voiceCats, '2026-12-05').needsAiFallback, true);
+
+console.log('✓ Verified local Indonesian voice parser & AI fallback triggers.\n');
 console.log('ALL SELF-CHECKS PASSED SUCCESSFULLY!');

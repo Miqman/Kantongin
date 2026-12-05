@@ -8,6 +8,7 @@
     result: ParsedTransaction | null;
     isLoading: boolean;
     error: string | null;
+    parseSource?: 'local' | 'ai';
     onClose: () => void;
     onEditInForm?: (prefill: {
       amount: string;
@@ -24,6 +25,7 @@
     result,
     isLoading,
     error,
+    parseSource = 'ai',
     onClose,
     onEditInForm,
   }: Props = $props();
@@ -166,8 +168,17 @@
       <!-- Header -->
       <div class="px-6 pt-5 pb-3 border-b border-outline-variant/10 flex justify-between items-center bg-surface/50">
         <div class="flex items-center gap-2">
-          <span class="material-symbols-outlined text-primary text-xl">auto_awesome</span>
-          <h2 class="font-headline font-bold text-base text-on-surface">Hasil Parsing AI</h2>
+          <span class="material-symbols-outlined text-primary text-xl">
+            {parseSource === 'local' ? 'bolt' : 'auto_awesome'}
+          </span>
+          <h2 class="font-headline font-bold text-base text-on-surface">
+            {parseSource === 'local' ? 'Hasil Parsing Lokal' : 'Hasil Parsing AI'}
+          </h2>
+          {#if parseSource === 'local' && !isLoading && result}
+            <span class="text-[10px] font-bold px-2 py-0.5 rounded-full bg-secondary/10 text-secondary">
+              Instan · Non-AI
+            </span>
+          {/if}
         </div>
         <button
           type="button"
@@ -197,7 +208,16 @@
         {:else if result}
           <!-- Amount Box -->
           <div class="p-5 rounded-2xl bg-surface-container-low border border-outline-variant/10 text-center space-y-1">
-            <p class="text-[10px] font-semibold text-on-surface-variant uppercase tracking-wider">Total Terdeteksi</p>
+            <div class="flex items-center justify-center gap-2">
+              <p class="text-[10px] font-semibold text-on-surface-variant uppercase tracking-wider">Total Terdeteksi</p>
+              <span
+                class="text-[10px] font-bold px-2 py-0.5 rounded-full {result.transaction_type === 'income'
+                  ? 'bg-secondary/10 text-secondary'
+                  : 'bg-primary/10 text-primary'}"
+              >
+                {result.transaction_type === 'income' ? 'Pemasukan' : 'Pengeluaran'}
+              </span>
+            </div>
             <p class="font-headline text-3xl font-extrabold text-on-surface amount-badge">
               Rp {Math.abs(result.amount ?? 0).toLocaleString('id-ID')}
             </p>

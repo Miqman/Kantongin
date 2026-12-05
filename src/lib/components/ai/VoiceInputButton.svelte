@@ -4,6 +4,8 @@
   import AITransactionModal from './AITransactionModal.svelte';
   import { toast } from '$lib/stores/toast.svelte';
   import { appStore } from '$lib/stores/app.svelte';
+  import { parseVoiceLocally } from '$lib/voice-parser';
+  import { getLocalTodayISO } from '$lib/recurring';
 
   interface Props {
     onPrefillForm?: (data: {
@@ -23,12 +25,12 @@
   let offlineOpen = $state(false);
   let modalOpen = $state(false);
   let parsedResult = $state<ParsedTransaction | null>(null);
+  let parseSource = $state<'local' | 'ai'>('local');
   let parseError = $state<string | null>(null);
   let isRetrying = $state(false);
   let transcript = $state('');
 
   let recognition: any = null;
-  let healthPromise: Promise<boolean> | null = null;
 
   async function checkHealth(): Promise<boolean> {
     try {
@@ -42,23 +44,57 @@
   }
 
   async function processTranscript(text: string) {
-    if (!text.trim()) {
+    const cleanText = text.trim();
+    if (!cleanText) {
       voiceState = 'idle';
       return;
     }
 
+    const categoryNames = appStore.categories.map((c) => c.name);
+
+    // 1. Jalur utama: parser lokal (instan, gratis, jalan offline & Mode Tamu)
+    const localAttempt = parseVoiceLocally(cleanText, categoryNames, getLocalTodayISO());
+    if (!localAttempt.needsAiFallback && localAttempt.parsed.amount) {
+      parseSource = 'local';
+      parseError = null;
+      parsedResult = localAttempt.parsed;
+      modalOpen = true;
+      voiceState = 'done';
+      return;
+    }
+
+    // 2. Fallback ke AI jika kalimat rumit / multi-item / nominal belum tertangkap
+    if (!appStore.user) {
+      parseSource = 'local';
+      parsedResult = null;
+      parseError =
+        'Kalimat belum bisa dipahami secara lokal. Coba ucapkan seperti "Beli kopi 25 ribu", atau masuk akun untuk memakai fallback AI.';
+      modalOpen = true;
+      voiceState = 'error';
+      return;
+    }
+
     voiceState = 'processing';
-    modalOpen = true;
+    parseSource = 'ai';
     parseError = null;
     parsedResult = null;
+
+    const isOnline = await checkHealth();
+    if (!isOnline) {
+      voiceState = 'idle';
+      offlineOpen = true;
+      return;
+    }
+
+    modalOpen = true;
 
     try {
       const res = await fetch('/api/ai/parse-voice', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          transcript: text,
-          categoryNames: appStore.categories.map((c) => c.name),
+          transcript: cleanText,
+          categoryNames,
         }),
       });
 
@@ -102,11 +138,9 @@
       return;
     }
 
-    // ponytail: Start recording instantly without blocking on health check.
-    // Run health check concurrently in background; verified before AI parsing.
+    // Mulai merekam langsung tanpa health check; AI hanya dicek jika parser lokal butuh fallback
     voiceState = 'starting';
     transcript = '';
-    healthPromise = checkHealth();
 
     try {
       recognition = new SpeechRecognition();
@@ -139,14 +173,6 @@
         const text = transcript.trim();
         if (!text) {
           voiceState = 'idle';
-          return;
-        }
-
-        voiceState = 'processing';
-        const isOnline = await (healthPromise ?? checkHealth());
-        if (!isOnline) {
-          voiceState = 'idle';
-          offlineOpen = true;
           return;
         }
 
@@ -258,6 +284,7 @@
   result={parsedResult}
   isLoading={voiceState === 'processing'}
   error={parseError}
+  {parseSource}
   onClose={() => {
     modalOpen = false;
     voiceState = 'idle';
