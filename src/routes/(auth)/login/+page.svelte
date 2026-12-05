@@ -47,7 +47,7 @@
         appStore.setUser(data.user);
         // Automatically sync guest data to cloud
         await syncGuestToCloud().catch(console.error);
-        await appStore.fetchData({ force: true });
+        await Promise.all([appStore.fetchCategories(true), appStore.fetchData({ force: true })]);
         goto('/');
       }
     } catch {

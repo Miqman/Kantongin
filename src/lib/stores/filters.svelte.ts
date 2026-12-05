@@ -41,7 +41,8 @@ class HistoryFiltersStore {
   searchQuery = $state('');
   dateFilter = $state<DateFilterValue | null>(null);
   categoryId = $state('ALL');
-  type = $state<'ALL' | 'income' | 'expense'>('ALL');
+  walletId = $state('ALL');
+  type = $state<'ALL' | 'income' | 'expense' | 'transfer'>('ALL');
 
   range = $derived(dateFilterToRange(this.dateFilter));
 
@@ -49,6 +50,7 @@ class HistoryFiltersStore {
     this.searchQuery = '';
     this.dateFilter = null;
     this.categoryId = 'ALL';
+    this.walletId = 'ALL';
     this.type = 'ALL';
   }
 }

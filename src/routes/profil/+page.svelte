@@ -10,6 +10,7 @@
   import PaydaySetting from "$lib/components/settings/PaydaySetting.svelte";
   import EditProfileModal from "$lib/components/settings/EditProfileModal.svelte";
   import { db } from "$lib/db/dexie";
+  import { resolveTxType, txAbsAmount } from "$lib/wallet-helpers";
   import type { Transaction } from "$lib/types";
 
   let isLoggingOut = $state(false);
@@ -100,26 +101,31 @@
 
     try {
       if (appStore.user) {
-        let url = `/api/transactions?limit=10000`;
+        let url = `/api/transactions?limit=10000&exclude_transfer=true`;
         if (start) url += `&start_date=${start}`;
         if (end) url += `&end_date=${end}`;
 
         const res = await fetch(url);
         if (!res.ok) throw new Error("Gagal mengambil data dari server");
         const json = await res.json();
-        return json.data ?? [];
+        const rows: Transaction[] = json.data ?? [];
+        return rows.filter((t) => resolveTxType(t) !== "transfer");
       } else {
         const txs = await db.transactions.toArray();
         const catData = await db.categories.toArray();
         const catMap = new Map(catData.map((c) => [c.id, c]));
 
-        let filtered: Transaction[] = txs.map((tx) => ({
-          ...tx,
-          category: catMap.get(tx.category_id) ?? null,
-        }));
+        let filtered: Transaction[] = txs
+          .filter((tx) => resolveTxType(tx) !== "transfer")
+          .map((tx) => ({
+            ...tx,
+            type: resolveTxType(tx),
+            amount: txAbsAmount(tx),
+            category: tx.category_id ? (catMap.get(tx.category_id) ?? null) : null,
+          }));
 
-        if (start) filtered = filtered.filter((tx) => tx.date >= start);
-        if (end) filtered = filtered.filter((tx) => tx.date <= end);
+        if (start) filtered = filtered.filter((tx) => tx.date.slice(0, 10) >= start);
+        if (end) filtered = filtered.filter((tx) => tx.date.slice(0, 10) <= end);
 
         return filtered.sort(
           (a, b) => new Date(b.date).getTime() - new Date(a.date).getTime(),
@@ -152,8 +158,8 @@
         }),
         t.category?.name ?? "Tanpa Kategori",
         t.note ?? "",
-        Math.abs(Number(t.amount)),
-        Number(t.amount) < 0 ? "Pemasukan" : "Pengeluaran",
+        txAbsAmount(t),
+        resolveTxType(t) === "income" ? "Pemasukan" : "Pengeluaran",
       ]);
 
       const csvContent =
@@ -236,11 +242,11 @@
       doc.setTextColor(0);
 
       const totalPemasukan = dataToExport
-        .filter((t) => Number(t.amount) < 0)
-        .reduce((sum, t) => sum + Math.abs(Number(t.amount)), 0);
+        .filter((t) => resolveTxType(t) === "income")
+        .reduce((sum, t) => sum + txAbsAmount(t), 0);
       const totalPengeluaran = dataToExport
-        .filter((t) => Number(t.amount) >= 0)
-        .reduce((sum, t) => sum + Number(t.amount), 0);
+        .filter((t) => resolveTxType(t) === "expense")
+        .reduce((sum, t) => sum + txAbsAmount(t), 0);
 
       doc.setFontSize(9);
       doc.text(
@@ -260,8 +266,8 @@
           }),
           t.category?.name ?? "Tanpa Kategori",
           t.note ?? "-",
-          Number(t.amount) < 0 ? "Pemasukan" : "Pengeluaran",
-          Math.abs(Number(t.amount)).toLocaleString("id-ID"),
+          resolveTxType(t) === "income" ? "Pemasukan" : "Pengeluaran",
+          txAbsAmount(t).toLocaleString("id-ID"),
         ]);
 
       const foot = [
@@ -455,6 +461,25 @@
       </div>
 
       <PaydaySetting />
+
+      <a
+        href="/profil/wallets"
+        class="p-5 flex items-center justify-between hover:bg-surface-container-high transition-colors cursor-pointer group border-b border-outline-variant/5"
+      >
+        <div class="flex items-center gap-4">
+          <span
+            class="material-symbols-outlined text-on-surface-variant group-hover:text-primary transition-colors"
+          >
+            account_balance_wallet
+          </span>
+          <span class="font-medium">Kelola Dompet</span>
+        </div>
+        <span
+          class="material-symbols-outlined text-on-surface-variant text-sm group-hover:translate-x-0.5 transition-transform"
+        >
+          chevron_right
+        </span>
+      </a>
 
       <a
         href="/profil/categories"

@@ -1,158 +1,276 @@
-import db from '$lib/db/dexie';
+import db, { generateId } from '$lib/db/dexie';
 import { logger } from '$lib/logger';
+import {
+  MIGRATION_BATCH_SIZE,
+  chunkArray,
+  planBudgetMigration,
+  planCategoryMigration,
+  type ServerCategoryLike,
+  type SyncBudgetLike,
+} from './sync-helpers';
+import { planWalletMigration, resolveTxType, txAbsAmount } from './wallet-helpers';
+import type { Wallet } from '$lib/types';
 
-/**
- * Migrates all local (IndexedDB) guest data to Supabase via the API Bridge.
- * Returns the number of successfully migrated transactions.
- */
-export async function migrateGuestToCloud(): Promise<number> {
-  const localTransactions = await db.transactions.toArray();
-  const localCategories = await db.categories.toArray();
+let migrationInFlight: Promise<number> | null = null;
 
-  if (localTransactions.length === 0) {
-    logger.log('[Sync] Tidak ada transaksi lokal untuk dimigrasi.');
+async function runMigrationInternal(): Promise<number> {
+  const [localTransactions, localCategories, localBudgets, localWallets] = await Promise.all([
+    db.transactions.toArray(),
+    db.categories.toArray(),
+    db.budgets.toArray(),
+    db.wallets.toArray(),
+  ]);
+
+  const hasCustomCategories = localCategories.some((c) => !c.is_default);
+  const hasCustomWallets = localWallets.some(
+    (w) => w.name.trim().toLowerCase() !== 'dompet utama' || Number(w.initial_balance) !== 0
+  );
+
+  if (
+    localTransactions.length === 0 &&
+    localBudgets.length === 0 &&
+    !hasCustomCategories &&
+    !hasCustomWallets
+  ) {
+    logger.log('[Sync] Tidak ada data tamu untuk dimigrasi.');
     if (localCategories.length > 0) await db.categories.clear();
+    if (localWallets.length > 0) await db.wallets.clear();
     return 0;
   }
 
-  logger.log(`[Sync] Starting migration: ${localTransactions.length} transactions, ${localCategories.length} local categories.`);
-
-  // ─── STEP 1: Fetch default Supabase categories ────────────────────────────
-  let supabaseDefaultCategories: Array<{ id: string; name: string }> = [];
-  try {
-    const res = await fetch('/api/categories');
-    if (res.ok) supabaseDefaultCategories = await res.json();
-  } catch (e) {
-    logger.warn('[Sync] Cannot fetch default categories from server:', e);
-  }
-
-  const defaultCatByName = new Map(
-    supabaseDefaultCategories.map((c) => [c.name.toLowerCase(), c.id])
+  logger.log(
+    `[Sync] Starting migration: ${localWallets.length} wallets, ${localTransactions.length} transactions, ${localCategories.length} categories, ${localBudgets.length} budgets.`
   );
 
-  // ─── STEP 2: Separate matched vs custom categories ────────────────────────
-  const categoryIdMap = new Map<string, string>();
-  const customCatsToCreate: Array<{ localId: string; name: string; icon: string; color: string }> = [];
+  // ─── STEP 1: Fetch server wallets (lazy-creates 'Dompet Utama') & migrate ─
+  const walletRes = await fetch('/api/wallets');
+  if (!walletRes.ok) {
+    throw new Error(`Gagal mengambil dompet server: ${walletRes.status}`);
+  }
+  const serverWallets: Wallet[] = await walletRes.json();
+  const primaryServerWalletId = serverWallets[0]?.id;
+  if (!primaryServerWalletId) {
+    throw new Error('Dompet utama server tidak tersedia');
+  }
 
-  for (const localCat of localCategories) {
-    const matchedId = defaultCatByName.get(localCat.name.toLowerCase());
-    if (matchedId) {
-      categoryIdMap.set(localCat.id, matchedId);
-    } else {
-      customCatsToCreate.push({
-        localId: localCat.id,
-        name: localCat.name,
-        icon: localCat.icon,
-        color: localCat.color,
+  const {
+    walletIdMap,
+    walletsToCreate,
+    duplicateLocalToPrimary: dupWallets,
+  } = planWalletMigration(localWallets, serverWallets);
+
+  // Jika 'Dompet Utama' lokal punya initial_balance non-0 sementara server masih 0, sinkronkan
+  for (const localW of localWallets) {
+    const matchedServerId = walletIdMap.get(localW.id);
+    if (!matchedServerId) continue;
+    const serverW = serverWallets.find((w) => w.id === matchedServerId);
+    if (
+      serverW &&
+      Number(serverW.initial_balance) === 0 &&
+      Number(localW.initial_balance) !== 0
+    ) {
+      await fetch(`/api/wallets/${matchedServerId}`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ initial_balance: Number(localW.initial_balance) }),
       });
     }
   }
 
-  // ─── STEP 3: Batch-create custom categories ───────────────────────────────
+  for (const w of walletsToCreate) {
+    const res = await fetch('/api/wallets', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        name: w.name,
+        kind: w.kind,
+        initial_balance: w.initial_balance,
+        is_archived: w.is_archived,
+      }),
+    });
+    if (!res.ok) {
+      const errBody = await res.text().catch(() => '');
+      throw new Error(`Gagal membuat dompet "${w.name}": ${res.status} ${errBody}`);
+    }
+    const created: Wallet = await res.json();
+    walletIdMap.set(w.localId, created.id);
+  }
+
+  for (const [dupLocalId, primaryLocalId] of dupWallets.entries()) {
+    const serverId = walletIdMap.get(primaryLocalId);
+    if (serverId) walletIdMap.set(dupLocalId, serverId);
+  }
+
+  // ─── STEP 2: Fetch existing server categories (default + user custom) ─────
+  const catRes = await fetch('/api/categories');
+  if (!catRes.ok) {
+    throw new Error(`Gagal mengambil kategori server: ${catRes.status}`);
+  }
+  const serverCategories: ServerCategoryLike[] = await catRes.json();
+
+  const { categoryIdMap, customCatsToCreate, duplicateLocalToPrimary } =
+    planCategoryMigration(localCategories, serverCategories);
+
+  // ─── STEP 3: Create missing custom categories sequentially ────────────────
   const createdCatIds: string[] = [];
 
-  if (customCatsToCreate.length > 0) {
-    logger.log(`[Sync] Creating ${customCatsToCreate.length} custom categories in batch...`);
-    try {
-      const results = await Promise.allSettled(
-        customCatsToCreate.map((cat) =>
-          fetch('/api/categories', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-              name: cat.name,
-              icon: cat.icon,
-              color: cat.color,
-              is_default: false,
-            }),
-          }).then(async (res) => {
-            if (!res.ok) throw new Error(await res.text());
-            const newCat = await res.json();
-            return { localId: cat.localId, serverId: newCat.id as string };
-          })
-        )
-      );
+  for (const cat of customCatsToCreate) {
+    const res = await fetch('/api/categories', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        name: cat.name,
+        icon: cat.icon,
+        color: cat.color,
+        is_default: false,
+      }),
+    });
 
-      for (const result of results) {
-        if (result.status === 'fulfilled') {
-          categoryIdMap.set(result.value.localId, result.value.serverId);
-          createdCatIds.push(result.value.serverId);
-        } else {
-          logger.warn('[Sync] Failed to create a custom category:', result.reason);
-        }
+    if (!res.ok) {
+      const errBody = await res.text().catch(() => '');
+      if (createdCatIds.length > 0) {
+        await Promise.allSettled(
+          createdCatIds.map((id) => fetch(`/api/categories/${id}`, { method: 'DELETE' }))
+        );
       }
-    } catch (e) {
-      logger.warn('[Sync] Error creating custom categories:', e);
+      throw new Error(`Gagal membuat kategori "${cat.name}": ${res.status} ${errBody}`);
+    }
+
+    const newCat = await res.json();
+    categoryIdMap.set(cat.localId, newCat.id as string);
+    createdCatIds.push(newCat.id as string);
+  }
+
+  for (const [dupLocalId, primaryLocalId] of duplicateLocalToPrimary.entries()) {
+    const serverId = categoryIdMap.get(primaryLocalId);
+    if (serverId) {
+      categoryIdMap.set(dupLocalId, serverId);
     }
   }
 
-  // ─── STEP 4: Remap transaction category_ids ───────────────────────────────
-  const transactionsToMigrate = localTransactions.map((tx) => ({
-    amount: tx.amount,
-    category_id: categoryIdMap.get(tx.category_id) ?? tx.category_id,
-    note: tx.note ?? '',
-    date: tx.date,
-    created_at: tx.created_at,
-  }));
+  // ─── STEP 4: Ensure stable client_id & remap wallets/categories ───────────
+  const transactionsWithClientId = await Promise.all(
+    localTransactions.map(async (tx) => {
+      if (tx.client_id) return tx;
+      const client_id = generateId();
+      await db.transactions.update(tx.id, { client_id });
+      return { ...tx, client_id };
+    })
+  );
 
-  // ─── STEP 5: Batch insert transactions via API Bridge ─────────────────────
-  const res = await fetch('/api/transactions/batch', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ transactions: transactionsToMigrate }),
+  const transactionsToMigrate = transactionsWithClientId.map((tx) => {
+    const resolvedType = resolveTxType(tx);
+    const mappedWalletId = (tx.wallet_id && walletIdMap.get(tx.wallet_id)) || primaryServerWalletId;
+    const mappedToWalletId =
+      resolvedType === 'transfer' && tx.to_wallet_id
+        ? (walletIdMap.get(tx.to_wallet_id) ?? primaryServerWalletId)
+        : null;
+    const mappedCategoryId =
+      resolvedType === 'transfer'
+        ? null
+        : tx.category_id
+          ? (categoryIdMap.get(tx.category_id) ?? tx.category_id)
+          : null;
+
+    return {
+      client_id: tx.client_id,
+      type: resolvedType,
+      amount: txAbsAmount(tx),
+      category_id: mappedCategoryId,
+      wallet_id: mappedWalletId,
+      to_wallet_id: mappedToWalletId,
+      note: tx.note ?? '',
+      date: tx.date.slice(0, 10),
+      created_at: tx.created_at,
+    };
   });
 
-  if (!res.ok) {
-    const errBody = await res.text();
-    logger.error('[Sync] Batch insert failed:', errBody);
+  // ─── STEP 5: Chunked idempotent upsert via /api/transactions/batch ────────
+  const chunks = chunkArray(transactionsToMigrate, MIGRATION_BATCH_SIZE);
+  let migratedCount = 0;
 
-    // Rollback custom categories on failure
-    if (createdCatIds.length > 0) {
-      logger.log(`[Sync] Rolling back ${createdCatIds.length} created categories...`);
-      await Promise.allSettled(
-        createdCatIds.map((id) =>
-          fetch(`/api/categories/${id}`, { method: 'DELETE' })
-        )
-      );
+  for (let i = 0; i < chunks.length; i++) {
+    const chunk = chunks[i];
+    const res = await fetch('/api/transactions/batch', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ transactions: chunk }),
+    });
+
+    if (!res.ok) {
+      const errBody = await res.text().catch(() => '');
+      logger.error(`[Sync] Batch ${i + 1}/${chunks.length} failed:`, errBody);
+
+      if (migratedCount === 0 && createdCatIds.length > 0) {
+        logger.log(`[Sync] Rolling back ${createdCatIds.length} created categories...`);
+        await Promise.allSettled(
+          createdCatIds.map((id) => fetch(`/api/categories/${id}`, { method: 'DELETE' }))
+        );
+      }
+
+      throw new Error(`Gagal migrasi transaksi (batch ${i + 1}/${chunks.length}): ${res.status}`);
     }
 
-    throw new Error(`Gagal migrasi transaksi ke server: ${res.status}`);
+    const result = await res.json();
+    migratedCount += Number(result.count ?? 0);
   }
 
-  const result = await res.json();
-  const migratedCount: number = result.count ?? 0;
-  logger.log(`[Sync] Successfully migrated ${migratedCount} transactions.`);
+  logger.log(
+    `[Sync] Migrated ${migratedCount} new transactions across ${chunks.length} batch(es).`
+  );
 
-  // ─── STEP 6: Migrate budgets ──────────────────────────────────────────────
-  const localBudgets = await db.budgets.toArray();
+  // ─── STEP 6: Deduplicated budget migration ────────────────────────────────
   if (localBudgets.length > 0) {
-    logger.log(`[Sync] Migrating ${localBudgets.length} budgets...`);
-    await Promise.allSettled(
-      localBudgets.map((b) =>
-        fetch('/api/budgets', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            limit_amount: b.limit_amount,
-            period: b.period,
-            category_id: b.category_id
-              ? (categoryIdMap.get(b.category_id) ?? b.category_id)
-              : null,
-          }),
-        })
-      )
-    );
+    const bdgRes = await fetch('/api/budgets');
+    if (!bdgRes.ok) {
+      throw new Error(`Gagal mengambil budget server: ${bdgRes.status}`);
+    }
+    const serverBudgets: SyncBudgetLike[] = await bdgRes.json();
+    const budgetsToCreate = planBudgetMigration(localBudgets, serverBudgets, categoryIdMap);
+
+    for (const budget of budgetsToCreate) {
+      const res = await fetch('/api/budgets', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(budget),
+      });
+      if (!res.ok) {
+        throw new Error(`Gagal migrasi budget: ${res.status}`);
+      }
+    }
   }
 
-  // ─── STEP 7: Clear local IndexedDB ────────────────────────────────────────
-  await db.transactions.clear();
-  await db.categories.clear();
-  await db.budgets.clear();
+  // ─── STEP 7: Clear local IndexedDB only after all steps succeed ───────────
+  await Promise.all([
+    db.transactions.clear(),
+    db.categories.clear(),
+    db.budgets.clear(),
+    db.wallets.clear(),
+  ]);
   logger.log('[Sync] Local IndexedDB cleared.');
 
   return migratedCount;
 }
 
+/**
+ * Memigrasikan seluruh data mode tamu (IndexedDB) ke Supabase secara idempoten.
+ * Aman dipanggil berulang kali atau dari dua tab bersamaan.
+ */
+export function migrateGuestToCloud(): Promise<number> {
+  if (migrationInFlight) return migrationInFlight;
+
+  const execute = async (): Promise<number> => {
+    if (typeof navigator !== 'undefined' && navigator.locks?.request) {
+      return navigator.locks.request('dompetku_guest_migration', () => runMigrationInternal());
+    }
+    return runMigrationInternal();
+  };
+
+  migrationInFlight = execute().finally(() => {
+    migrationInFlight = null;
+  });
+
+  return migrationInFlight;
+}
+
 export { migrateGuestToCloud as syncGuestToCloud };
-
-

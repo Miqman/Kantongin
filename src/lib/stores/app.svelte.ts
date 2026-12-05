@@ -1,13 +1,16 @@
 import db, { generateId } from '$lib/db/dexie';
 import { logger } from '$lib/logger';
 import { migrateGuestToCloud } from '$lib/sync';
+import { computeWalletBalances, resolveTxType, txAbsAmount } from '$lib/wallet-helpers';
 import type {
   AppUser,
   Transaction,
   Budget,
   Category,
+  Wallet,
   TransactionInput,
   CategoryInput,
+  WalletInput,
   BudgetPeriod,
 } from '$lib/types';
 
@@ -30,6 +33,7 @@ const getInitialPaydayDate = (): number => {
 
 let fetchDataInFlight: Promise<void> | null = null;
 let fetchCatsInFlight: Promise<void> | null = null;
+let fetchWalletsInFlight: Promise<void> | null = null;
 let globalInitialized = false;
 
 class AppStore {
@@ -37,9 +41,10 @@ class AppStore {
   transactions = $state<Transaction[]>([]);
   budgets = $state<Budget[]>([]);
   categories = $state<Category[]>([]);
-  isLoading = $state(true);          // Initial loading state
-  isSyncing = $state(false);         // Background non-blocking sync state
-  isLoadingMore = $state(false);     // Infinite scroll pagination state
+  wallets = $state<Wallet[]>([]);
+  isLoading = $state(true);
+  isSyncing = $state(false);
+  isLoadingMore = $state(false);
   hasMore = $state(false);
   nextCursor = $state<string | null>(null);
   error = $state<string | null>(null);
@@ -50,6 +55,9 @@ class AppStore {
   // ── Derived State ─────────────────────────────────────────────────────────
   isGuest = $derived(this.user === null);
   categoryMap = $derived(new Map(this.categories.map((c) => [c.id, c])));
+  walletMap = $derived(new Map(this.wallets.map((w) => [w.id, w])));
+  activeWallets = $derived(this.wallets.filter((w) => !w.is_archived));
+  primaryWalletId = $derived(this.activeWallets[0]?.id ?? this.wallets[0]?.id ?? '');
 
   // ── Auth & Initialization ─────────────────────────────────────────────────
   async checkAuth(): Promise<AppUser | null> {
@@ -61,7 +69,10 @@ class AppStore {
         this.setUser(activeUser);
 
         if (activeUser?.user_metadata?.payday_date) {
-          const payday = Math.max(1, Math.min(31, Number(activeUser.user_metadata.payday_date) || 27));
+          const payday = Math.max(
+            1,
+            Math.min(31, Number(activeUser.user_metadata.payday_date) || 27)
+          );
           this.paydayDate = payday;
           if (typeof window !== 'undefined') {
             localStorage.setItem('payday_date', String(payday));
@@ -85,12 +96,16 @@ class AppStore {
     if (!globalInitialized) {
       globalInitialized = true;
 
-      // Handle automatic guest migration if user is authenticated and local data exists
       if (this.user) {
         try {
-          const localCount = await db.transactions.count();
-          if (localCount > 0) {
-            logger.log(`[AppStore Migration] Migrating ${localCount} guest transactions...`);
+          const [txCount, bdgCount, catCount, walletCount] = await Promise.all([
+            db.transactions.count(),
+            db.budgets.count(),
+            db.categories.count(),
+            db.wallets.count(),
+          ]);
+          if (txCount > 0 || bdgCount > 0 || catCount > 0 || walletCount > 0) {
+            logger.log('[AppStore Migration] Checking guest data for migration...');
             await migrateGuestToCloud();
           }
         } catch (err) {
@@ -98,13 +113,165 @@ class AppStore {
         }
       }
 
-      await this.fetchCategories(true);
+      await Promise.all([this.fetchCategories(true), this.fetchWallets(true)]);
       await this.fetchData({ force: true });
     }
   }
 
   setUser(user: AppUser | null) {
     this.user = user;
+  }
+
+  // ── Wallets ───────────────────────────────────────────────────────────────
+  async fetchWallets(force = false): Promise<void> {
+    if (fetchWalletsInFlight) return fetchWalletsInFlight;
+    if (!force && this.wallets.length > 0) return;
+
+    fetchWalletsInFlight = (async () => {
+      try {
+        if (this.user) {
+          const res = await fetch('/api/wallets');
+          if (!res.ok) throw new Error('Gagal mengambil dompet');
+          const data: Wallet[] = await res.json();
+          this.wallets = Array.isArray(data) ? data : [];
+        } else {
+          let localWallets = await db.wallets.toArray();
+          if (localWallets.length === 0) {
+            const defaultWallet = {
+              id: generateId(),
+              user_id: null,
+              name: 'Dompet Utama',
+              kind: 'cash' as const,
+              initial_balance: 0,
+              is_archived: false,
+              created_at: new Date().toISOString(),
+            };
+            await db.wallets.add(defaultWallet);
+            localWallets = [defaultWallet];
+          }
+          const localTxs = await db.transactions.toArray();
+          const withBalances = computeWalletBalances(localWallets, localTxs);
+          withBalances.sort((a, b) => {
+            if (a.is_archived !== b.is_archived) return a.is_archived ? 1 : -1;
+            return a.created_at.localeCompare(b.created_at);
+          });
+          this.wallets = withBalances;
+        }
+      } catch (err) {
+        logger.error('[AppStore] Fetch Wallets Error:', err);
+      } finally {
+        fetchWalletsInFlight = null;
+      }
+    })();
+
+    return fetchWalletsInFlight;
+  }
+
+  async addWallet(data: WalletInput): Promise<Wallet> {
+    try {
+      if (this.user) {
+        const res = await fetch('/api/wallets', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            name: data.name.trim(),
+            kind: data.kind,
+            initial_balance: Number(data.initial_balance ?? 0),
+            is_archived: Boolean(data.is_archived ?? false),
+          }),
+        });
+        if (!res.ok) {
+          const errBody = await res.json().catch(() => ({}));
+          throw new Error(errBody?.error ?? 'Gagal menambah dompet');
+        }
+        const saved: Wallet = await res.json();
+        await this.fetchWallets(true);
+        return saved;
+      } else {
+        const newWallet = {
+          id: generateId(),
+          user_id: null,
+          name: data.name.trim(),
+          kind: data.kind,
+          initial_balance: Number(data.initial_balance ?? 0),
+          is_archived: Boolean(data.is_archived ?? false),
+          created_at: new Date().toISOString(),
+        };
+        await db.wallets.add(newWallet);
+        await this.fetchWallets(true);
+        return { ...newWallet, balance: newWallet.initial_balance };
+      }
+    } catch (err) {
+      logger.error('[AppStore] Add Wallet Error:', err);
+      throw err;
+    }
+  }
+
+  async updateWallet(id: string, data: Partial<WalletInput>): Promise<void> {
+    try {
+      if (this.user) {
+        const res = await fetch(`/api/wallets/${id}`, {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(data),
+        });
+        if (!res.ok) {
+          const errBody = await res.json().catch(() => ({}));
+          throw new Error(errBody?.error ?? 'Gagal memperbarui dompet');
+        }
+      } else {
+        if (data.is_archived === true) {
+          const otherActive = this.wallets.filter((w) => !w.is_archived && w.id !== id);
+          if (otherActive.length === 0) {
+            throw new Error('Minimal harus ada satu dompet aktif');
+          }
+        }
+        await db.wallets.update(id, {
+          ...(data.name !== undefined ? { name: data.name.trim() } : {}),
+          ...(data.kind !== undefined ? { kind: data.kind } : {}),
+          ...(data.initial_balance !== undefined
+            ? { initial_balance: Number(data.initial_balance) }
+            : {}),
+          ...(data.is_archived !== undefined ? { is_archived: data.is_archived } : {}),
+        });
+      }
+      await this.fetchWallets(true);
+    } catch (err) {
+      logger.error('[AppStore] Update Wallet Error:', err);
+      throw err;
+    }
+  }
+
+  async deleteWallet(id: string): Promise<{ archived?: boolean; deleted?: boolean }> {
+    try {
+      if (this.user) {
+        const res = await fetch(`/api/wallets/${id}`, { method: 'DELETE' });
+        const json = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          throw new Error(json?.error ?? 'Gagal menghapus dompet');
+        }
+        await this.fetchWallets(true);
+        return json;
+      } else {
+        const otherActive = this.wallets.filter((w) => !w.is_archived && w.id !== id);
+        if (otherActive.length === 0) {
+          throw new Error('Minimal harus ada satu dompet aktif');
+        }
+        const localTxs = await db.transactions.toArray();
+        const used = localTxs.some((t) => t.wallet_id === id || t.to_wallet_id === id);
+        if (used) {
+          await db.wallets.update(id, { is_archived: true });
+          await this.fetchWallets(true);
+          return { archived: true };
+        }
+        await db.wallets.delete(id);
+        await this.fetchWallets(true);
+        return { deleted: true };
+      }
+    } catch (err) {
+      logger.error('[AppStore] Delete Wallet Error:', err);
+      throw err;
+    }
   }
 
   // ── Read: Data Fetching with Non-blocking Background Support ───────────────
@@ -131,35 +298,45 @@ class AppStore {
           const [txRes, bdgRes] = await Promise.all([
             fetch('/api/transactions'),
             fetch('/api/budgets'),
+            this.fetchWallets(true),
           ]);
 
           const txJson = await txRes.json();
           const bdgData: Budget[] = await bdgRes.json();
 
-          const txData: Transaction[] = Array.isArray(txJson)
+          const rawTx: Transaction[] = Array.isArray(txJson)
             ? txJson
             : (txJson.data ?? []);
+          const txData: Transaction[] = rawTx.map((tx) => ({
+            ...tx,
+            type: resolveTxType(tx),
+            amount: txAbsAmount(tx),
+          }));
           const nextCursor: string | null = txJson.nextCursor ?? null;
           const hasMore: boolean = txJson.hasMore ?? false;
 
-          // Reactively update arrays without full reload
           this.transactions = txData;
           this.budgets = Array.isArray(bdgData) ? bdgData : [];
           this.nextCursor = nextCursor;
           this.hasMore = hasMore;
           this.lastFetchedAt = Date.now();
         } else {
-          // Guest mode via Dexie IndexedDB
-          const txData = await db.transactions.orderBy('date').reverse().toArray();
-          const catData = await db.categories.toArray();
+          await this.fetchWallets(true);
+          const [txData, catData, bdgData] = await Promise.all([
+            db.transactions.orderBy('date').reverse().toArray(),
+            db.categories.toArray(),
+            db.budgets.toArray(),
+          ]);
           const catMap = new Map(catData.map((c) => [c.id, c as Category]));
 
           const txWithCategories: Transaction[] = txData.map((tx) => ({
             ...tx,
-            category: catMap.get(tx.category_id) ?? null,
+            type: resolveTxType(tx),
+            amount: txAbsAmount(tx),
+            wallet_id: tx.wallet_id || this.primaryWalletId,
+            to_wallet_id: tx.to_wallet_id ?? null,
+            category: tx.category_id ? (catMap.get(tx.category_id) ?? null) : null,
           }));
-
-          const bdgData = await db.budgets.toArray();
 
           this.transactions = txWithCategories;
           this.budgets = bdgData as Budget[];
@@ -187,7 +364,11 @@ class AppStore {
     try {
       const res = await fetch(`/api/transactions?cursor=${encodeURIComponent(this.nextCursor)}`);
       const json = await res.json();
-      const newItems: Transaction[] = json.data ?? [];
+      const newItems: Transaction[] = (json.data ?? []).map((tx: Transaction) => ({
+        ...tx,
+        type: resolveTxType(tx),
+        amount: txAbsAmount(tx),
+      }));
 
       const existingIds = new Set(this.transactions.map((t) => t.id));
       const dedupedNewItems = newItems.filter((t) => !existingIds.has(t.id));
@@ -241,16 +422,23 @@ class AppStore {
   // ── Transactions: Optimistic Mutation Actions ─────────────────────────────
   async addTransaction(data: TransactionInput): Promise<Transaction> {
     const catMap = this.categoryMap;
+    const normalizedType = data.type;
+    const normalizedAmount = Math.abs(Number(data.amount));
+    const walletId = data.wallet_id || this.primaryWalletId;
+    const toWalletId = normalizedType === 'transfer' ? (data.to_wallet_id ?? null) : null;
+    const categoryId = normalizedType === 'transfer' ? null : data.category_id;
 
     if (this.user) {
-      // Optimistic update: instantly prepend to reactive state
       const tempId = `temp_${Date.now()}`;
       const optimisticTx: Transaction = {
         id: tempId,
         user_id: this.user.id,
-        amount: data.amount,
-        category_id: data.category_id,
-        category: catMap.get(data.category_id) ?? null,
+        type: normalizedType,
+        amount: normalizedAmount,
+        category_id: categoryId,
+        category: categoryId ? (catMap.get(categoryId) ?? null) : null,
+        wallet_id: walletId,
+        to_wallet_id: toWalletId,
         note: data.note ?? '',
         date: data.date,
         created_at: new Date().toISOString(),
@@ -262,32 +450,45 @@ class AppStore {
         const res = await fetch('/api/transactions', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(data),
+          body: JSON.stringify({
+            type: normalizedType,
+            amount: normalizedAmount,
+            category_id: categoryId,
+            wallet_id: walletId,
+            to_wallet_id: toWalletId,
+            note: data.note ?? '',
+            date: data.date,
+            ...(data.client_id ? { client_id: data.client_id } : {}),
+          }),
         });
 
-        if (!res.ok) throw new Error('Gagal menambah transaksi');
+        if (!res.ok) {
+          const errBody = await res.json().catch(() => ({}));
+          throw new Error(errBody?.error ?? 'Gagal menambah transaksi');
+        }
         const saved: Transaction = await res.json();
 
-        // Swap optimistic item with server truth
-        this.transactions = this.transactions.map((tx) =>
-          tx.id === tempId ? saved : tx
-        );
+        this.transactions = this.transactions.map((tx) => (tx.id === tempId ? saved : tx));
         this.lastFetchedAt = Date.now();
+        await this.fetchWallets(true);
         return saved;
       } catch (err) {
-        // Rollback on failure
         this.transactions = this.transactions.filter((tx) => tx.id !== tempId);
         logger.error('[AppStore] Add Transaction Error:', err);
         throw err;
       }
     } else {
-      // Guest mode
+      const clientId = data.client_id ?? generateId();
       const newTx: Transaction = {
         id: generateId(),
         user_id: null,
-        amount: data.amount,
-        category_id: data.category_id,
-        category: catMap.get(data.category_id) ?? null,
+        client_id: clientId,
+        type: normalizedType,
+        amount: normalizedAmount,
+        category_id: categoryId,
+        category: categoryId ? (catMap.get(categoryId) ?? null) : null,
+        wallet_id: walletId,
+        to_wallet_id: toWalletId,
         note: data.note ?? '',
         date: data.date,
         created_at: new Date().toISOString(),
@@ -296,33 +497,50 @@ class AppStore {
       await db.transactions.add({
         id: newTx.id,
         user_id: null,
+        client_id: clientId,
+        type: newTx.type,
         amount: newTx.amount,
         category_id: newTx.category_id,
+        wallet_id: newTx.wallet_id,
+        to_wallet_id: newTx.to_wallet_id,
         note: newTx.note,
         date: newTx.date,
         created_at: newTx.created_at,
       });
 
       this.transactions = [newTx, ...this.transactions];
+      await this.fetchWallets(true);
       return newTx;
     }
   }
 
-  async updateTransaction(id: string, data: Partial<TransactionInput>): Promise<void> {
+  async updateTransaction(id: string, data: TransactionInput): Promise<void> {
     const catMap = this.categoryMap;
+    const normalizedType = data.type;
+    const normalizedAmount = Math.abs(Number(data.amount));
+    const walletId = data.wallet_id || this.primaryWalletId;
+    const toWalletId = normalizedType === 'transfer' ? (data.to_wallet_id ?? null) : null;
+    const categoryId = normalizedType === 'transfer' ? null : data.category_id;
+
+    const payload = {
+      type: normalizedType,
+      amount: normalizedAmount,
+      category_id: categoryId,
+      wallet_id: walletId,
+      to_wallet_id: toWalletId,
+      note: data.note ?? '',
+      date: data.date,
+    };
 
     if (this.user) {
       const prevTransactions = this.transactions;
 
-      // Optimistic update
       this.transactions = this.transactions.map((tx) =>
         tx.id === id
           ? {
               ...tx,
-              ...data,
-              category: data.category_id
-                ? (catMap.get(data.category_id) ?? tx.category)
-                : tx.category,
+              ...payload,
+              category: categoryId ? (catMap.get(categoryId) ?? tx.category) : null,
             }
           : tx
       );
@@ -331,23 +549,21 @@ class AppStore {
         const res = await fetch(`/api/transactions/${id}`, {
           method: 'PUT',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(data),
+          body: JSON.stringify(payload),
         });
 
         if (!res.ok) throw new Error('Gagal update transaksi');
         const saved: Transaction = await res.json();
 
-        this.transactions = this.transactions.map((tx) =>
-          tx.id === id ? saved : tx
-        );
+        this.transactions = this.transactions.map((tx) => (tx.id === id ? saved : tx));
+        await this.fetchWallets(true);
       } catch (err) {
-        // Rollback
         this.transactions = prevTransactions;
         logger.error('[AppStore] Update Transaction Error:', err);
         throw err;
       }
     } else {
-      await db.transactions.update(id, data);
+      await db.transactions.update(id, payload);
       await this.fetchData({ force: true, background: true });
     }
   }
@@ -355,14 +571,13 @@ class AppStore {
   async deleteTransaction(id: string): Promise<void> {
     if (this.user) {
       const prevTransactions = this.transactions;
-      // Optimistic delete
       this.transactions = this.transactions.filter((tx) => tx.id !== id);
 
       try {
         const res = await fetch(`/api/transactions/${id}`, { method: 'DELETE' });
         if (!res.ok) throw new Error('Gagal menghapus transaksi');
+        await this.fetchWallets(true);
       } catch (err) {
-        // Rollback
         this.transactions = prevTransactions;
         logger.error('[AppStore] Delete Transaction Error:', err);
         throw err;
@@ -370,6 +585,7 @@ class AppStore {
     } else {
       await db.transactions.delete(id);
       this.transactions = this.transactions.filter((tx) => tx.id !== id);
+      await this.fetchWallets(true);
     }
   }
 
@@ -377,15 +593,33 @@ class AppStore {
     if (data.length === 0) return;
     const catMap = this.categoryMap;
 
+    const normalized = data.map((item) => {
+      const type = item.type;
+      return {
+        type,
+        amount: Math.abs(Number(item.amount)),
+        category_id: type === 'transfer' ? null : item.category_id,
+        wallet_id: item.wallet_id || this.primaryWalletId,
+        to_wallet_id: type === 'transfer' ? (item.to_wallet_id ?? null) : null,
+        note: item.note ?? '',
+        date: item.date,
+        client_id: item.client_id ?? generateId(),
+      };
+    });
+
     if (this.user) {
       const now = Date.now();
-      const tempTxs: Transaction[] = data.map((item, idx) => ({
+      const tempTxs: Transaction[] = normalized.map((item, idx) => ({
         id: `temp_bulk_${now}_${idx}`,
         user_id: this.user!.id,
+        client_id: item.client_id,
+        type: item.type,
         amount: item.amount,
         category_id: item.category_id,
-        category: catMap.get(item.category_id) ?? null,
-        note: item.note ?? '',
+        category: item.category_id ? (catMap.get(item.category_id) ?? null) : null,
+        wallet_id: item.wallet_id,
+        to_wallet_id: item.to_wallet_id,
+        note: item.note,
         date: item.date,
         created_at: new Date().toISOString(),
       }));
@@ -397,7 +631,7 @@ class AppStore {
         const res = await fetch('/api/transactions/batch', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ transactions: data }),
+          body: JSON.stringify({ transactions: normalized }),
         });
 
         if (!res.ok) {
@@ -405,7 +639,6 @@ class AppStore {
           throw new Error(errBody?.error ?? 'Gagal menyimpan transaksi bulk');
         }
 
-        // Silent background fetch to get full server records
         await this.fetchData({ force: true, background: true });
       } catch (err) {
         this.transactions = this.transactions.filter((t) => !tempIds.has(t.id));
@@ -414,12 +647,16 @@ class AppStore {
       }
     } else {
       const now = new Date().toISOString();
-      const newTxs = data.map((item) => ({
+      const newTxs = normalized.map((item) => ({
         id: generateId(),
         user_id: null,
+        client_id: item.client_id,
+        type: item.type,
         amount: item.amount,
         category_id: item.category_id,
-        note: item.note ?? '',
+        wallet_id: item.wallet_id,
+        to_wallet_id: item.to_wallet_id,
+        note: item.note,
         date: item.date,
         created_at: now,
       }));
@@ -594,4 +831,3 @@ class AppStore {
 }
 
 export const appStore = new AppStore();
-

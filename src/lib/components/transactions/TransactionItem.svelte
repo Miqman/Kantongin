@@ -9,6 +9,7 @@
     amount: string;
     date: string;
     isIncome?: boolean;
+    isTransfer?: boolean;
     iconColorClass?: string;
     onDelete?: () => void;
     onEdit?: () => void;
@@ -22,6 +23,7 @@
     amount,
     date,
     isIncome = false,
+    isTransfer = false,
     iconColorClass = 'text-primary',
     onDelete,
     onEdit,
@@ -60,7 +62,11 @@
   }
 
   let amountColor = $derived(
-    isIncome ? 'var(--app-secondary)' : 'var(--app-tertiary)'
+    isTransfer
+      ? 'var(--app-on-surface-variant)'
+      : isIncome
+        ? 'var(--app-secondary)'
+        : 'var(--app-tertiary)'
   );
 </script>
 
@@ -103,7 +109,7 @@
     class="relative z-10 flex items-center justify-between px-3.5 py-3 bg-surface-container-lowest border border-outline-variant/10 rounded-2xl cursor-pointer select-none"
   >
     <div class="flex items-center gap-3">
-      <div class="w-10 h-10 rounded-xl flex items-center justify-center flex-shrink-0 {isIncome ? 'bg-secondary/10' : 'bg-primary/8'} {iconColorClass}">
+      <div class="w-10 h-10 rounded-xl flex items-center justify-center flex-shrink-0 {isTransfer ? 'bg-surface-container-high' : isIncome ? 'bg-secondary/10' : 'bg-primary/8'} {iconColorClass}">
         <span
           class="material-symbols-outlined text-[20px]"
           style="font-variation-settings: 'FILL' 1, 'wght' 400;"

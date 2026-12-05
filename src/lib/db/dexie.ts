@@ -1,10 +1,25 @@
 import Dexie, { type EntityTable } from 'dexie';
+import type { TransactionType, WalletKind } from '$lib/types';
+
+export interface LocalWallet {
+  id: string;
+  user_id: string | null;
+  name: string;
+  kind: WalletKind;
+  initial_balance: number;
+  is_archived: boolean;
+  created_at: string;
+}
 
 export interface LocalTransaction {
   id: string;
   user_id: string | null;
+  client_id?: string;
+  type: TransactionType;
   amount: number;
-  category_id: string;
+  category_id: string | null;
+  wallet_id: string;
+  to_wallet_id?: string | null;
   note: string;
   date: string;
   created_at: string;
@@ -31,6 +46,7 @@ const db = new Dexie('KantonginDB') as Dexie & {
   transactions: EntityTable<LocalTransaction, 'id'>;
   categories: EntityTable<LocalCategory, 'id'>;
   budgets: EntityTable<LocalBudget, 'id'>;
+  wallets: EntityTable<LocalWallet, 'id'>;
 };
 
 // Schema declaration — strictly backward-compatible
@@ -45,6 +61,65 @@ db.version(2).stores({
   budgets: 'id, period',
 });
 
+db.version(3)
+  .stores({
+    transactions: 'id, date, category_id, client_id',
+    categories: 'id, is_default',
+    budgets: 'id, period',
+  })
+  .upgrade(async (tx) => {
+    await tx
+      .table('transactions')
+      .toCollection()
+      .modify((item: Partial<LocalTransaction>) => {
+        if (!item.client_id) {
+          item.client_id = generateId();
+        }
+      });
+  });
+
+db.version(4)
+  .stores({
+    transactions: 'id, date, category_id, client_id, wallet_id, to_wallet_id, type',
+    categories: 'id, is_default',
+    budgets: 'id, period',
+    wallets: 'id, is_archived',
+  })
+  .upgrade(async (tx) => {
+    const walletsTable = tx.table('wallets');
+    let existingWallets: LocalWallet[] = await walletsTable.toArray();
+    let primaryWalletId = existingWallets[0]?.id;
+
+    if (!primaryWalletId) {
+      primaryWalletId = generateId();
+      await walletsTable.add({
+        id: primaryWalletId,
+        user_id: null,
+        name: 'Dompet Utama',
+        kind: 'cash',
+        initial_balance: 0,
+        is_archived: false,
+        created_at: new Date().toISOString(),
+      });
+    }
+
+    await tx
+      .table('transactions')
+      .toCollection()
+      .modify((item: Partial<LocalTransaction>) => {
+        if (!item.type) {
+          item.type = Number(item.amount ?? 0) < 0 ? 'income' : 'expense';
+        }
+        item.amount = Math.abs(Number(item.amount ?? 0));
+        if (!item.wallet_id) {
+          item.wallet_id = primaryWalletId;
+        }
+        if (item.to_wallet_id === undefined) {
+          item.to_wallet_id = null;
+        }
+      });
+  });
+
 export { db };
 export default db;
 
@@ -58,4 +133,3 @@ export const generateId = (): string => {
     return v.toString(16);
   });
 };
-

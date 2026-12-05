@@ -1,8 +1,9 @@
 <script lang="ts">
   import { appStore } from '$lib/stores/app.svelte';
-  import { getCycleBounds, normalizeDateStr } from '$lib/cycle';
+  import { getCycleBounds } from '$lib/cycle';
+  import { computeFinancialSummary } from '$lib/wallet-helpers';
   import { formatNumber } from '$lib/utils';
-  import type { Transaction } from '$lib/types';
+  import type { Transaction, WalletKind } from '$lib/types';
   import db from '$lib/db/dexie';
 
   let showAllTime = $state(false);
@@ -15,62 +16,18 @@
   let totalBulanIni = $state(0);
   let sisaBudget = $state(0);
 
-  function calcSummary(
-    allTxs: Transaction[],
-    monthTxs: Transaction[],
-    prevMonthTxs: Transaction[],
-    todayStr: string
-  ) {
-    const atIncome = allTxs
-      .filter((t) => Number(t.amount) < 0)
-      .reduce((s, t) => s + Math.abs(Number(t.amount)), 0);
-    const atExpense = allTxs
-      .filter((t) => Number(t.amount) > 0)
-      .reduce((s, t) => s + Number(t.amount), 0);
-    totalDanaAllTime = atIncome - atExpense;
-
-    const mIncome = monthTxs
-      .filter((t) => Number(t.amount) < 0)
-      .reduce((s, t) => s + Math.abs(Number(t.amount)), 0);
-    const mExpense = monthTxs
-      .filter((t) => Number(t.amount) > 0)
-      .reduce((s, t) => s + Number(t.amount), 0);
-    const mBalance = mIncome - mExpense;
-    totalDanaBulanIni = mBalance;
-    totalBulanIni = mExpense;
-
-    const todayExp = allTxs
-      .filter((t) => normalizeDateStr(t.date) === todayStr && Number(t.amount) > 0)
-      .reduce((s, t) => s + Number(t.amount), 0);
-    totalHariIni = todayExp;
-
-    const pIncome = prevMonthTxs
-      .filter((t) => Number(t.amount) < 0)
-      .reduce((s, t) => s + Math.abs(Number(t.amount)), 0);
-    const pExpense = prevMonthTxs
-      .filter((t) => Number(t.amount) > 0)
-      .reduce((s, t) => s + Number(t.amount), 0);
-    const pBalance = pIncome - pExpense;
-    if (pBalance !== 0) {
-      growthBulanIni = ((mBalance - pBalance) / Math.abs(pBalance)) * 100;
-    } else if (mBalance !== 0) {
-      growthBulanIni = 100;
-    } else {
-      growthBulanIni = 0;
-    }
-
-    const monthBudget = appStore.budgets
-      .filter((b) => b.period === 'monthly')
-      .reduce((s, b) => s + Number(b.limit_amount || 0), 0);
-    sisaBudget = monthBudget - mExpense;
+  function walletKindIcon(kind: WalletKind): string {
+    if (kind === 'bank') return 'account_balance';
+    if (kind === 'ewallet') return 'smartphone';
+    return 'payments';
   }
 
   $effect(() => {
     if (appStore.isLoading) return;
 
-    // Track reactive dependencies so summary recomputes on transaction/budget changes
     appStore.transactions;
     appStore.budgets;
+    appStore.wallets;
     appStore.paydayDate;
     appStore.user;
 
@@ -92,7 +49,7 @@
           growthBulanIni = data.growthBulanIni ?? 0;
 
           const monthBudget = appStore.budgets
-            .filter((b) => b.period === 'monthly')
+            .filter((b) => b.period === 'monthly' && !b.category_id)
             .reduce((s, b) => s + Number(b.limit_amount || 0), 0);
           sisaBudget = monthBudget - totalBulanIni;
         })
@@ -101,19 +58,38 @@
           summaryLoading = false;
         });
     } else {
-      db.transactions.toArray().then((all) => {
-        const monthTxs = all.filter((t) => {
-          const d = t.date && t.date.length >= 10 ? t.date.slice(0, 10) : '';
-          return d >= mStart && d <= mEnd;
-        });
-        const prevTxs = all.filter((t) => {
-          const d = t.date && t.date.length >= 10 ? t.date.slice(0, 10) : '';
-          return d >= pStart && d <= pEnd;
-        });
+      Promise.all([db.transactions.toArray(), db.wallets.toArray()])
+        .then(([all, localWallets]) => {
+          const monthTxs = all.filter((t) => {
+            const d = t.date && t.date.length >= 10 ? t.date.slice(0, 10) : '';
+            return d >= mStart && d <= mEnd;
+          });
+          const prevTxs = all.filter((t) => {
+            const d = t.date && t.date.length >= 10 ? t.date.slice(0, 10) : '';
+            return d >= pStart && d <= pEnd;
+          });
 
-        calcSummary(all as Transaction[], monthTxs as Transaction[], prevTxs as Transaction[], todayStr);
-        summaryLoading = false;
-      }).catch(console.error);
+          const summary = computeFinancialSummary(
+            all as unknown as Transaction[],
+            monthTxs as unknown as Transaction[],
+            prevTxs as unknown as Transaction[],
+            todayStr,
+            localWallets
+          );
+
+          totalDanaAllTime = summary.totalDanaAllTime;
+          totalDanaBulanIni = summary.totalDanaBulanIni;
+          totalBulanIni = summary.totalBulanIni;
+          totalHariIni = summary.totalHariIni;
+          growthBulanIni = summary.growthBulanIni;
+
+          const monthBudget = appStore.budgets
+            .filter((b) => b.period === 'monthly' && !b.category_id)
+            .reduce((s, b) => s + Number(b.limit_amount || 0), 0);
+          sisaBudget = monthBudget - totalBulanIni;
+          summaryLoading = false;
+        })
+        .catch(console.error);
     }
   });
 
@@ -133,7 +109,7 @@
   <div class="relative z-10 flex items-center gap-2">
     <p class="font-label text-[10px] font-semibold tracking-[0.12em] uppercase text-on-surface-variant/70">
       {#if showAllTime}
-        Semua waktu
+        Semua dompet
       {:else if appStore.paydayDate === 1}
         Bulan ini
       {:else}
@@ -143,7 +119,7 @@
     <button
       type="button"
       onclick={() => (showAllTime = !showAllTime)}
-      title={showAllTime ? 'Tampilkan siklus ini' : 'Tampilkan semua waktu'}
+      title={showAllTime ? 'Tampilkan siklus ini' : 'Tampilkan total semua dompet'}
       class="flex items-center gap-1 rounded-full px-2.5 py-1 text-[10px] font-semibold tracking-wide border border-outline-variant/20 text-on-surface-variant/60 hover:bg-surface-container-high hover:text-on-surface hover:border-outline-variant/40 transition-all duration-200 active:scale-95 cursor-pointer"
     >
       <span class="material-symbols-outlined text-[12px]">
@@ -180,6 +156,47 @@
     </p>
   {/if}
 </section>
+
+<!-- Wallets Strip -->
+{#if appStore.activeWallets.length > 0}
+  <section class="space-y-2.5">
+    <div class="flex justify-between items-center">
+      <h2 class="font-label text-[10px] font-bold uppercase tracking-[0.12em] text-on-surface-variant/70">
+        Dompet Anda
+      </h2>
+      <a
+        href="/profil/wallets"
+        class="text-[10px] font-semibold text-primary/80 hover:text-primary uppercase tracking-[0.1em] flex items-center gap-0.5"
+      >
+        Kelola
+        <span class="material-symbols-outlined text-[12px]">chevron_right</span>
+      </a>
+    </div>
+    <div class="flex gap-2.5 overflow-x-auto pb-1 scrollbar-hide">
+      {#each appStore.activeWallets as w (w.id)}
+        <a
+          href="/profil/wallets"
+          class="min-w-[148px] flex-shrink-0 p-3.5 rounded-2xl bg-surface-container-low border border-outline-variant/10 hover:bg-surface-container transition-colors flex flex-col gap-2"
+        >
+          <div class="flex items-center justify-between gap-2">
+            <span class="material-symbols-outlined text-primary text-[18px]">
+              {walletKindIcon(w.kind)}
+            </span>
+            <span class="text-[9px] font-bold uppercase tracking-wider text-on-surface-variant/50">
+              {w.kind === 'ewallet' ? 'E-Wallet' : w.kind === 'bank' ? 'Bank' : 'Tunai'}
+            </span>
+          </div>
+          <div>
+            <p class="text-xs font-semibold text-on-surface truncate">{w.name}</p>
+            <p class="font-headline text-sm font-extrabold text-on-surface amount-badge mt-0.5">
+              Rp {formatNumber(w.balance ?? w.initial_balance ?? 0)}
+            </p>
+          </div>
+        </a>
+      {/each}
+    </div>
+  </section>
+{/if}
 
 <!-- Bento Grid: Summary Cards -->
 <section class="grid grid-cols-2 md:grid-cols-3 gap-3">
@@ -220,7 +237,7 @@
   </div>
 
   <!-- Sisa Budget -->
-  {#if sisaBudget !== 0 || appStore.budgets.some((b) => b.period === 'monthly')}
+  {#if sisaBudget !== 0 || appStore.budgets.some((b) => b.period === 'monthly' && !b.category_id)}
     <div
       class="col-span-2 md:col-span-1 p-4 rounded-2xl flex flex-col justify-between gap-4 border transition-all duration-300 card-spotlight {sisaBudget < 0 ? 'bg-error/6 border-error/20' : 'bg-surface-container-low border-outline-variant/8'}"
     >
@@ -249,10 +266,9 @@
         <span class="material-symbols-outlined text-on-surface-variant text-[18px]">savings</span>
       </div>
       <div>
-        <p class="font-label text-[9px] font-semibold text-on-surface-variant/60 tracking-[0.1em] uppercase mb-1">Budget bulanan</p>
-        <p class="text-xs text-on-surface-variant/50 font-medium">Belum diatur</p>
+        <p class="font-label text-[9px] font-semibold text-on-surface-variant/60 tracking-[0.1em] uppercase mb-1">Budget</p>
+        <p class="text-xs font-medium text-on-surface-variant">Belum diatur</p>
       </div>
     </div>
   {/if}
 </section>
-

@@ -2,6 +2,7 @@
   import { goto } from "$app/navigation";
   import { appStore } from "$lib/stores/app.svelte";
   import { toast } from "$lib/stores/toast.svelte";
+  import { resolveTxType, txAbsAmount } from "$lib/wallet-helpers";
   import TransactionItem from "$lib/components/transactions/TransactionItem.svelte";
 
   let recent = $derived(appStore.transactions.slice(0, 5));
@@ -43,24 +44,47 @@
       {/each}
     {:else if recent.length > 0}
       {#each recent as trx (trx.id)}
-        {@const isIncome = Number(trx.amount) < 0}
-        {@const absoluteAmountStr = Math.abs(Number(trx.amount)).toLocaleString(
-          "id-ID",
-        )}
+        {@const txType = resolveTxType(trx)}
+        {@const isIncome = txType === "income"}
+        {@const isTransfer = txType === "transfer"}
+        {@const absoluteAmountStr = txAbsAmount(trx).toLocaleString("id-ID")}
+        {@const fromWalletName = appStore.walletMap.get(trx.wallet_id)?.name}
+        {@const toWalletName = trx.to_wallet_id
+          ? appStore.walletMap.get(trx.to_wallet_id)?.name
+          : undefined}
+        {@const transferSubtitle =
+          fromWalletName && toWalletName
+            ? `${fromWalletName} → ${toWalletName}`
+            : trx.note || "Transfer antar dompet"}
         <TransactionItem
           id={trx.id}
-          icon={trx.category?.icon || "payments"}
-          category={trx.category?.name || "Tanpa Kategori"}
-          vendor={trx.note || "Transaksi biasa"}
-          amount={isIncome
-            ? `+ Rp ${absoluteAmountStr}`
-            : `- Rp ${absoluteAmountStr}`}
+          icon={isTransfer
+            ? "swap_horiz"
+            : trx.category?.icon || "payments"}
+          category={isTransfer
+            ? "Transfer"
+            : trx.category?.name || "Tanpa Kategori"}
+          vendor={isTransfer
+            ? trx.note
+              ? `${transferSubtitle} • ${trx.note}`
+              : transferSubtitle
+            : trx.note || fromWalletName || "Transaksi biasa"}
+          amount={isTransfer
+            ? `Rp ${absoluteAmountStr}`
+            : isIncome
+              ? `+ Rp ${absoluteAmountStr}`
+              : `- Rp ${absoluteAmountStr}`}
           date={new Date(trx.date).toLocaleDateString("id-ID", {
             day: "2-digit",
             month: "short",
           })}
           {isIncome}
-          iconColorClass={isIncome ? "text-secondary" : "text-primary"}
+          {isTransfer}
+          iconColorClass={isTransfer
+            ? "text-on-surface-variant"
+            : isIncome
+              ? "text-secondary"
+              : "text-primary"}
           onEdit={() => handleEdit(trx.id)}
           onDelete={() => handleDelete(trx.id)}
         />

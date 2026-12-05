@@ -9,6 +9,7 @@
     onPrefillForm?: (data: {
       amount: string;
       categoryId: string;
+      walletId?: string;
       note: string;
       date: string;
       transactionType: 'expense' | 'income';
